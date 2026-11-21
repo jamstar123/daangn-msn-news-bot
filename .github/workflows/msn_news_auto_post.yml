@@ -1,0 +1,45 @@
+name: Today News 24h Auto Post (10x Daily + Breaking News)
+
+on:
+  schedule:
+    # 24시간 매 정시 실행:
+    # - 정기 10회 (KST 07, 09, 10, 12, 13, 15, 17, 19, 21, 22시): 무조건 1편 발행
+    # - 그 외 시간대: 초고클릭/고관심 화제 기사 감지 시 즉시 추가 발행 (10개 제한 무관)
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish_msn_news:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Python 3.10 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: MSN 고클릭 뉴스 수집·요약 및 당근 카페 발행
+        env:
+          DAANGN_COOKIE: ${{ secrets.DAANGN_COOKIE }}
+          NEWS_CAFE_SLUG: ${{ secrets.NEWS_CAFE_SLUG }}
+          NEWS_BOARD_ID: ${{ secrets.NEWS_BOARD_ID || 'free' }}
+        run: |
+          python3 msn_news_runner.py --slug "${NEWS_CAFE_SLUG}" --board "${NEWS_BOARD_ID}"
+
+      - name: 발행 완료된 원고 이동 내역 커밋 및 푸시
+        if: always()
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add manuscripts/ 2>/dev/null || true
+          if git diff --staged --quiet; then
+            echo "변경 사항 없음"
+          else
+            git commit -m "Auto: MSN 뉴스 요약 원고 발행 완료 및 대기열 업데이트"
+            git push
+          fi
