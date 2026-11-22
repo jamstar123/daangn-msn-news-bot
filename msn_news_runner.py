@@ -71,6 +71,19 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
         if m:
             existing_ids.add(m.group(1))
 
+    # 차단 목록 (2026-11-22): 대기열 원고를 지우면 파일이 사라져 중복 검사에서도
+    # 빠져 다시 수집됨 (이진우 기사 AA2hUj2x가 세 번 재유입). 삭제한 cid는
+    # blocked_cids.txt에 남겨 두어 대기열·발행 폴더와 무관하게 영구 차단한다.
+    # 원고 삭제 시 그 cid를 같은 커밋으로 이 파일에 추가할 것.
+    blocked_ids = set()
+    blocklist_path = BASE_DIR / "blocked_cids.txt"
+    if blocklist_path.exists():
+        blocked_ids = {
+            ln.strip()
+            for ln in blocklist_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        }
+
     # 화제의 뉴스 토픽 채널에서만 가져오기 (사용자 지시 2026-11-22)
     feed_url = f"https://assets.msn.com/service/news/feed/pages/channelfeed?apikey={MSN_API_KEY}&cm=ko-kr&it=web&channelId=tp-Y_08e2dfa5-fc63-4143-a127-2c4963904232"
     all_cards = []
@@ -103,7 +116,7 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
         if c.get("type") != "article":
             continue
         cid = c.get("id")
-        if not cid or cid in seen or cid in existing_ids:
+        if not cid or cid in seen or cid in existing_ids or cid in blocked_ids:
             continue
         seen.add(cid)
         title = str(c.get("title", "")).strip()
