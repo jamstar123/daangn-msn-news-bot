@@ -149,7 +149,7 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 title_tokens = [w for w in re.findall(r"[가-힣]{2,}", title) if w not in ("뉴스", "속보", "단독", "오늘", "최근", "관련", "기자")]
                 if title_tokens:
                     for _, other_cid, other_title, _ in candidates:
-                        if len(unique_img_urls) >= 1:
+                        if len(unique_img_urls) >= 3:
                             break
                         if other_cid == cid:
                             continue
@@ -161,7 +161,7 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                                     ou = (oimg.get("url") or "").strip()
                                     if ou and ou not in unique_img_urls:
                                         unique_img_urls.append(ou)
-                                        if len(unique_img_urls) >= 1:
+                                        if len(unique_img_urls) >= 3:
                                             break
                             except Exception:
                                 continue
@@ -187,12 +187,12 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
             txt_name = f"news_{num_str}_{cid}.txt"
             txt_path = QUEUE_DIR / txt_name
 
-            # 기사 대표 이미지 1장만 다운로드 (SHA256 해시로 동일 사진 100% 중복 차단)
+            # 기사 내 이미지 + 관련 기사 보충 이미지 최대 3장까지 다운로드 (SHA256 해시로 동일 사진 100% 중복 차단)
             import hashlib
             downloaded_imgs = []
             seen_hashes = set()
             for u in unique_img_urls:
-                if len(downloaded_imgs) >= 1:
+                if len(downloaded_imgs) >= 3:
                     break
                 try:
                     img_req = urllib.request.Request(
@@ -216,63 +216,51 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
             if not downloaded_imgs:
                 continue
 
-            def to_ham_style(s: str) -> str:
-                # 뉴스 요약체: '~했어요'가 아니라 '~했음'으로 끝내기
-                # (벤치마크 카페 '오늘의 이슈' 스타일: 번호 목록 + ~함/~임 어미)
-                s = s.strip()
-                if s.endswith("어요."):
-                    return s[:-3] + "음."
-                if s.endswith("해요."):
-                    return s[:-3] + "함."
-                if s.endswith("돼요."):
-                    return s[:-3] + "됨."
-                if s.endswith("이에요."):
-                    return s[:-4] + "임."
-                if s.endswith("대요."):
-                    return s[:-3] + "음."
-                if s.endswith("거든요."):
-                    return s[:-4] + "음."
-                if s.endswith("더라고요."):
-                    return s[:-5] + "음."
-                if s.endswith("거죠."):
-                    return s[:-3] + "것임."
-                if s.endswith("습니다."):
-                    return s[:-4] + "음."
-                if s.endswith("입니다."):
-                    return s[:-4] + "임."
-                if s.endswith("합니다."):
-                    return s[:-4] + "함."
-                if s.endswith("한다."):
-                    return s[:-3] + "함."
-                if s.endswith("이다."):
-                    return s[:-3] + "임."
-                if s.endswith("다."):
-                    # 자소 단위 명사형: '만든다'->'만듦', '나빠진다'->'나빠짐',
-                    # '필요하다'->'필요함', '크다'->'큼', '길다'->'김'
-                    # (받침 ㄴ/없음은 ㅁ으로, 받침 ㄹ과 '든'은 겹받침 ㄻ으로)
-                    ch = s[-3]
-                    c = ord(ch) - 0xAC00
-                    if 0 <= c < 11172:
-                        cho = c // 588
-                        jung = (c % 588) // 28
-                        jong = c % 28
-                        if ch == "든":
-                            new_jong = 10  # ㄻ -> 듦
-                        elif jong == 8:
-                            new_jong = 10  # ㄹ -> ㄻ (김, 멂, 름)
-                        elif jong in (0, 4):
-                            new_jong = 16  # ㅁ
-                        else:
-                            new_jong = None
-                        if new_jong is not None:
-                            new_ch = chr(0xAC00 + (cho * 21 + jung) * 28 + new_jong)
-                            return s[:-3] + new_ch + "."
-                    return s[:-2] + "음."
-                if s.endswith("다"):
-                    return s[:-1] + "음"
-                return s
+            def to_smooth_tone(sentences: list[str]) -> list[str]:
+                # '~했어요' 반복 끊김 방지: 문장 위치에 따라 어미를 자연스럽게 변주
+                varied_haet = ["했어요.", "했거든요.", "했더라고요.", "한 셈이에요."]
+                varied_dwaet = ["됐어요.", "됐거든요.", "됐더라고요.", "된 거죠."]
+                varied_it = ["있어요.", "있거든요.", "있더라고요."]
+                out = []
+                for idx, text in enumerate(sentences):
+                    s = text.strip()
+                    s = re.sub(r"밝혔다\.", "밝혔대요.", s)
+                    s = re.sub(r"전했다\.", "전해졌어요.", s)
+                    s = re.sub(r"말했다\.", "말했대요.", s)
+                    s = re.sub(r"설명했다\.", "설명했거든요.", s)
+                    s = re.sub(r"강조했다\.", "강조했대요.", s)
+                    s = re.sub(r"알려졌다\.", "알려졌어요.", s)
+                    s = re.sub(r"나타났다\.", "나타났더라고요.", s)
+                    s = re.sub(r"드러났다\.", "드러났어요.", s)
+                    s = re.sub(r"보였다\.", "보였어요.", s)
+                    s = re.sub(r"됐다\.", varied_dwaet[idx % len(varied_dwaet)], s)
+                    s = re.sub(r"했다\.", varied_haet[idx % len(varied_haet)], s)
+                    s = re.sub(r"졌다\.", "졌어요.", s)
+                    s = re.sub(r"였다\.", "였어요.", s)
+                    s = re.sub(r"었다\.", "었어요.", s)
+                    s = re.sub(r"았다\.", "았어요.", s)
+                    s = re.sub(r"겠다\.", "겠어요.", s)
+                    s = re.sub(r"있다\.", varied_it[idx % len(varied_it)], s)
+                    s = re.sub(r"없다\.", "없거든요.", s)
+                    s = re.sub(r"된다\.", "돼요.", s)
+                    s = re.sub(r"한다\.", "해요.", s)
+                    s = re.sub(r"이다\.", "이에요.", s)
+                    s = re.sub(r"([가-힣])다\.", r"\1대요.", s)
+                    out.append(s)
+                return out
 
-            def trim_word_boundary(text: str, max_len: int = 44) -> str:
+            def pick_dynamic_subheadings(full_text: str) -> tuple[str, str]:
+                if re.search(r"건강|혈당|다이어트|음식|운동|암|병원|의사|수면|비만|라면", full_text):
+                    return ("왜 이런 결과가 나왔을까", "일상에서 챙겨둘 부분")
+                if re.search(r"월급|연봉|돈|통장|빚|상속|부동산|아파트|주식|물가|지원금|세금|금리", full_text):
+                    return ("알고 보면 무서운 내막", "미리 알아두면 좋은 기준")
+                if re.search(r"결혼|이혼|열애|배우|가수|방송|연예|아들|딸|근황", full_text):
+                    return ("화제가 된 진짜 이유", "사람들 반응은 어떨까")
+                if re.search(r"사고|사건|경찰|수사|폭로|논란|피해|사기|숨진|참사", full_text):
+                    return ("사건의 전말을 들여다보니", "앞으로 어떻게 흘러갈까")
+                return ("조금 더 자세히 들여다보면", "놓치면 아쉬운 핵심 정리")
+
+            def trim_word_boundary(text: str, max_len: int = 24) -> str:
                 t = text.strip()
                 if len(t) <= max_len:
                     return t
@@ -281,14 +269,28 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                     cut = cut.rsplit(" ", 1)[0]
                 return cut.strip()
 
-            def to_clean_headline(raw_t: str) -> str:
-                # 제목은 헤드라인 그대로: [속보] 같은 대괄호 태그만 빼고
-                # 'ㄷㄷㄷ😱' 같은 커뮤니티 후킹은 붙이지 않음
+            def to_community_title(raw_t: str) -> str:
                 t = re.sub(r"\[[^\]]+\]", "", raw_t)
-                t = re.sub(r"\s+", " ", t).strip()
-                if len(t) > 44:
-                    return trim_word_boundary(t, 44) + "…"
-                return t
+                t = re.sub(r"[“”‘’\"']", "", t)
+                # 하이픈(-)은 구분자로 쓰지 않기: F-16, U-17, MQ-1 같은 토큰이 깨짐
+                # 구분자는 쉼표·말줄임표·콜론·세로줄 + 앞뒤 공백 있는 하이픈/대시만 사용
+                parts = [p.strip() for p in re.split(r"[,·…:|]|\s+-\s+|\s+—\s+", t) if len(p.strip()) >= 10]
+                core = next((p for p in parts if len(p) <= 26), parts[0] if parts else t.strip())
+                core = re.sub(r"\s+", " ", core).strip()
+                if re.search(r"(논란|충격|경악|폭로|참사|사고|사기|피해)", core):
+                    core = re.sub(r"(논란|충격|경악|폭로|밝혀|공개)$", "", core).strip()
+                    return f"{trim_word_boundary(core, 22)} ㄷㄷㄷ😱"
+                if re.search(r"(감량|미모|몸매|근황|결혼|이혼|고백|열애)", core):
+                    core = re.sub(r"(밝혀|고백|공개|눈길|화제)$", "", core).strip()
+                    return f"{trim_word_boundary(core, 22)} 근황"
+                if re.search(r"(월급|연봉|재산|경제력|가격|지원금|혜택|폭등|대박|성공)", core):
+                    core = re.sub(r"(밝혀|공개|눈길|화제)$", "", core).strip()
+                    return f"{trim_word_boundary(core, 22)} 수준 ㄷㄷ"
+                if re.search(r"(주의|경고|조심|위험|실수|폭탄)", core):
+                    core = re.sub(r"(경고|당부|조언|밝혀)$", "", core).strip()
+                    return f"{trim_word_boundary(core, 20)}… 조심해야 할 듯😱"
+                core = re.sub(r"(밝혀|공개|전해|눈길|화제|주목|강조|고백)$", "", core).strip()
+                return f"{trim_word_boundary(core, 24)}…"
 
             def extract_sents(blocks: list[str]) -> list[str]:
                 res = []
@@ -297,54 +299,66 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                         p = p.strip()
                         if len(p) >= 12:
                             res.append(p)
-                return res
+                return to_smooth_tone(res)
 
-            def pick_numbered_items(all_lines: list[str], count: int = 5) -> list[str]:
-                # 핵심만 번호 목록으로: 날짜 표기·소제목 조각을 건너뛰고
-                # 완결된 문장만 추려서 ~함체로 바꿔 1~5번으로
+            def group_paragraphs(sents: list[str]) -> list[str]:
+                # 한 문장씩 한 문단으로: 일반인 독자가 한눈에 읽히게 짧게 끊기
+                return list(sents)
+
+            def pick_key_sentences(all_lines: list[str], count: int = 3) -> list[str]:
+                # 핵심만 먼저 던지기: 날짜 표기·소제목 조각을 건너뛰고
+                # 완결된 문장(어미가 '요/죠/대요' 등)만 추려서 요약 3줄로
                 sents = extract_sents(all_lines)
-                items: list[str] = []
-
-                def _try_add(s: str, require_da: bool) -> None:
-                    s = re.sub(r"^\([^)]*\)\s*", "", s)
-                    s = re.sub(r"^[가-힣]{2,4}\s+특파원\s*=\s*", "", s)
-                    s = s.strip()
-                    if len(s) < 20:
-                        return
-                    if require_da and not s.endswith("다."):
-                        return
-                    s = to_ham_style(s)
-                    if s not in items:
-                        items.append(s)
-
+                keys: list[str] = []
                 for s in sents:
-                    if len(items) >= count:
+                    s = re.sub(r"^\([^)]*\)\s*", "", s)  # (요하네스버그=연합뉴스) 같은 날짜 표기 제거
+                    s = re.sub(r"^[가-힣]{2,4}\s+특파원\s*=\s*", "", s)  # '나확진 특파원 =' 제거
+                    s = s.strip()
+                    if len(s) < 25:
+                        continue
+                    if not re.search(r"(요|죠|대요|거든요|더라고요|셈이에요|이에요|예요)\.$", s):
+                        continue
+                    if s not in keys:
+                        keys.append(s)
+                    if len(keys) >= count:
                         break
-                    _try_add(s, require_da=True)
-                if len(items) < 3:
-                    for s in sents:
-                        if len(items) >= count:
-                            break
-                        _try_add(s, require_da=False)
-                return items
+                return keys
 
-            clean_title = to_clean_headline(title)
-            items = pick_numbered_items(lines)
+            clean_title = to_community_title(title)
+            sub1, sub2 = pick_dynamic_subheadings(title + " " + raw_text)
             out_lines = [
                 f"제목: {clean_title}",
                 "게시판: free",
+                f"출처: {provider} (MSN 뉴스)",
                 "",
             ]
-            # 사진 1장만 맨 위에 (벤치마크 카페 형식)
+            # 핵심 요약 3줄을 맨 앞에: 일반인 독자가 한눈에 핵심을 파악하게
+            key_sents = pick_key_sentences(lines)
+            if key_sents:
+                out_lines.append("핵심 요약")
+                for ks in key_sents:
+                    out_lines.extend([f"• {ks}", ""])
+
             out_lines.extend([f"[이미지: {downloaded_imgs[0]}]", ""])
-            # 번호 목록: 1~5번, 한 줄에 한 문장
-            for idx, item in enumerate(items, 1):
-                out_lines.extend([f"{idx}.  {item}", ""])
-            # 출처는 본문 맨 아래, 언론사 이름만
-            out_lines.extend([f"출처 : {provider}", ""])
-            # 카페 고정 푸터
-            out_lines.extend(["투데이 뉴스 ➡️ 오늘의 이슈를 1분 정리로 전해요!!", ""])
-            out_lines.extend(["https://cafe.daangn.com/tudei-nyuseu-1b", ""])
+
+            # 섹션 1: 동적 소제목 + 최대 3문장(한 문장씩 한 문단) -> 사진 2
+            # 소제목 앞 '##' 제거: 당근 글에는 '##'가 그대로 노출됨
+            sec1_sents = extract_sents(lines[1:4])[:3]
+            if sec1_sents:
+                out_lines.extend(["", f"[{sub1}]", ""])
+                for p in group_paragraphs(sec1_sents):
+                    out_lines.extend([p, ""])
+                if len(downloaded_imgs) >= 2:
+                    out_lines.extend([f"[이미지: {downloaded_imgs[1]}]", ""])
+
+            # 섹션 2: 동적 소제목 + 최대 3문장(한 문장씩 한 문단) -> 사진 3
+            sec2_sents = extract_sents(lines[4:8])[:3]
+            if sec2_sents:
+                out_lines.extend(["", f"[{sub2}]", ""])
+                for p in group_paragraphs(sec2_sents):
+                    out_lines.extend([p, ""])
+                if len(downloaded_imgs) >= 3:
+                    out_lines.extend([f"[이미지: {downloaded_imgs[2]}]", ""])
 
             txt_path.write_text("\n".join(out_lines).strip() + "\n", encoding="utf-8")
             saved += 1
