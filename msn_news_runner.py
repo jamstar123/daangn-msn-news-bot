@@ -247,6 +247,26 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 if s.endswith("이다."):
                     return s[:-3] + "임."
                 if s.endswith("다."):
+                    # 자소 단위 명사형: '만든다'->'만듦', '나빠진다'->'나빠짐',
+                    # '필요하다'->'필요함', '크다'->'큼', '길다'->'김'
+                    # (받침 ㄴ/없음은 ㅁ으로, 받침 ㄹ과 '든'은 겹받침 ㄻ으로)
+                    ch = s[-3]
+                    c = ord(ch) - 0xAC00
+                    if 0 <= c < 11172:
+                        cho = c // 588
+                        jung = (c % 588) // 28
+                        jong = c % 28
+                        if ch == "든":
+                            new_jong = 10  # ㄻ -> 듦
+                        elif jong == 8:
+                            new_jong = 10  # ㄹ -> ㄻ (김, 멂, 름)
+                        elif jong in (0, 4):
+                            new_jong = 16  # ㅁ
+                        else:
+                            new_jong = None
+                        if new_jong is not None:
+                            new_ch = chr(0xAC00 + (cho * 21 + jung) * 28 + new_jong)
+                            return s[:-3] + new_ch + "."
                     return s[:-2] + "음."
                 if s.endswith("다"):
                     return s[:-1] + "음"
