@@ -329,7 +329,6 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
             out_lines = [
                 f"제목: {clean_title}",
                 "게시판: free",
-                f"출처: {provider} (MSN 뉴스)",
                 "",
             ]
             # 핵심 요약 3줄을 맨 앞에: 일반인 독자가 한눈에 핵심을 파악하게
@@ -359,6 +358,9 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                     out_lines.extend([p, ""])
                 if len(downloaded_imgs) >= 3:
                     out_lines.extend([f"[이미지: {downloaded_imgs[2]}]", ""])
+
+            # 출처는 글 마지막에
+            out_lines.extend(["", f"출처: {provider} (MSN 뉴스)"])
 
             txt_path.write_text("\n".join(out_lines).strip() + "\n", encoding="utf-8")
             saved += 1
