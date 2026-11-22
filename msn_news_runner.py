@@ -236,6 +236,12 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                     return s[:-5] + "음."
                 if s.endswith("거죠."):
                     return s[:-3] + "것임."
+                if s.endswith("습니다."):
+                    return s[:-4] + "음."
+                if s.endswith("입니다."):
+                    return s[:-4] + "임."
+                if s.endswith("합니다."):
+                    return s[:-4] + "함."
                 if s.endswith("한다."):
                     return s[:-3] + "함."
                 if s.endswith("이다."):
