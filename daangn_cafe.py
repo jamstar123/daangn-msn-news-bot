@@ -122,6 +122,42 @@ def get_image_dimensions_from_bytes(img_bytes: bytes) -> Tuple[int, int]:
     return 1080, 1080
 
 
+def _parse_inline_spans(text: str) -> List[Tuple[str, bool, bool]]:
+    """원고 한 줄 안의 인라인 서식 표시를 (텍스트, 볼드, 밑줄) 구간 리스트로 나눕니다.
+
+    표시법:
+    - **텍스트** -> 볼드
+    - __텍스트__ -> 밑줄
+    - **__텍스트__** 또는 __**텍스트**__ -> 볼드 + 밑줄
+    - 표시가 없는 구간은 평문입니다.
+    - ● 같은 일반 문자는 그대로 평문 구간에 들어갑니다.
+    """
+    spans: List[Tuple[str, bool, bool]] = []
+    pattern = re.compile(r"\*\*(.+?)\*\*|__(.+?)__")
+    pos = 0
+    for m in pattern.finditer(text):
+        if m.start() > pos:
+            spans.append((text[pos:m.start()], False, False))
+        if m.group(1) is not None:
+            inner = m.group(1)
+            um = re.fullmatch(r"__(.+?)__", inner, flags=re.S)
+            if um:
+                spans.append((um.group(1), True, True))
+            else:
+                spans.append((inner, True, False))
+        else:
+            inner = m.group(2)
+            bm = re.fullmatch(r"\*\*(.+?)\*\*", inner, flags=re.S)
+            if bm:
+                spans.append((bm.group(1), True, True))
+            else:
+                spans.append((inner, False, True))
+        pos = m.end()
+    if pos < len(text):
+        spans.append((text[pos:], False, False))
+    return spans
+
+
 class DaangnCafeError(Exception):
     def __init__(self, message: str, exit_code: int = EXIT_GENERAL_ERROR):
         super().__init__(message)
@@ -583,20 +619,29 @@ class DaangnCafeClient:
             elif item_type == "text":
                 text_val = item_val.strip()
                 if text_val:
-                    blocks.append(
-                        {
-                            "id": str(uuid.uuid4()),
-                            "type": "paragraph",
-                            "contents": [
-                                {
-                                    "id": str(uuid.uuid4()),
-                                    "type": "text",
-                                    "text": text_val,
-                                    "attributes": dict(default_attrs),
-                                }
-                            ],
-                        }
-                    )
+                    contents = []
+                    for seg_text, seg_bold, seg_underline in _parse_inline_spans(text_val):
+                        if not seg_text:
+                            continue
+                        attrs = dict(default_attrs)
+                        attrs["bold"] = seg_bold
+                        attrs["underline"] = seg_underline
+                        contents.append(
+                            {
+                                "id": str(uuid.uuid4()),
+                                "type": "text",
+                                "text": seg_text,
+                                "attributes": attrs,
+                            }
+                        )
+                    if contents:
+                        blocks.append(
+                            {
+                                "id": str(uuid.uuid4()),
+                                "type": "paragraph",
+                                "contents": contents,
+                            }
+                        )
 
         if extra_images:
             for extra_ref in extra_images:
