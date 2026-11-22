@@ -71,7 +71,8 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
         if m:
             existing_ids.add(m.group(1))
 
-    feed_url = f"https://assets.msn.com/service/news/feed/pages/channelfeed?apikey={MSN_API_KEY}&cm=ko-kr&it=web"
+    # 화제의 뉴스 토픽 채널에서만 가져오기 (사용자 지시 2026-11-22)
+    feed_url = f"https://assets.msn.com/service/news/feed/pages/channelfeed?apikey={MSN_API_KEY}&cm=ko-kr&it=web&channelId=tp-Y_08e2dfa5-fc63-4143-a127-2c4963904232"
     all_cards = []
     curr_url = feed_url
 
