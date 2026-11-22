@@ -272,7 +272,9 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
             def to_community_title(raw_t: str) -> str:
                 t = re.sub(r"\[[^\]]+\]", "", raw_t)
                 t = re.sub(r"[“”‘’\"']", "", t)
-                parts = [p.strip() for p in re.split(r"[,·…:\-|]", t) if len(p.strip()) >= 10]
+                # 하이픈(-)은 구분자로 쓰지 않기: F-16, U-17, MQ-1 같은 토큰이 깨짐
+                # 구분자는 쉼표·말줄임표·콜론·세로줄 + 앞뒤 공백 있는 하이픈/대시만 사용
+                parts = [p.strip() for p in re.split(r"[,·…:|]|\s+-\s+|\s+—\s+", t) if len(p.strip()) >= 10]
                 core = next((p for p in parts if len(p) <= 26), parts[0] if parts else t.strip())
                 core = re.sub(r"\s+", " ", core).strip()
                 if re.search(r"(논란|충격|경악|폭로|참사|사고|사기|피해)", core):
@@ -300,11 +302,27 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 return to_smooth_tone(res)
 
             def group_paragraphs(sents: list[str]) -> list[str]:
-                # 2문장씩 자연스럽게 묶어 툭툭 끊기지 않으면서도 모바일 가독성 확보
-                paras = []
-                for i in range(0, len(sents), 2):
-                    paras.append(" ".join(sents[i:i+2]))
-                return paras
+                # 한 문장씩 한 문단으로: 일반인 독자가 한눈에 읽히게 짧게 끊기
+                return list(sents)
+
+            def pick_key_sentences(all_lines: list[str], count: int = 3) -> list[str]:
+                # 핵심만 먼저 던지기: 날짜 표기·소제목 조각을 건너뛰고
+                # 완결된 문장(어미가 '요/죠/대요' 등)만 추려서 요약 3줄로
+                sents = extract_sents(all_lines)
+                keys: list[str] = []
+                for s in sents:
+                    s = re.sub(r"^\([^)]*\)\s*", "", s)  # (요하네스버그=연합뉴스) 같은 날짜 표기 제거
+                    s = re.sub(r"^[가-힣]{2,4}\s+특파원\s*=\s*", "", s)  # '나확진 특파원 =' 제거
+                    s = s.strip()
+                    if len(s) < 25:
+                        continue
+                    if not re.search(r"(요|죠|대요|거든요|더라고요|셈이에요|이에요|예요)\.$", s):
+                        continue
+                    if s not in keys:
+                        keys.append(s)
+                    if len(keys) >= count:
+                        break
+                return keys
 
             clean_title = to_community_title(title)
             sub1, sub2 = pick_dynamic_subheadings(title + " " + raw_text)
@@ -314,26 +332,29 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 f"출처: {provider} (MSN 뉴스)",
                 "",
             ]
-            # 도입부 2문장 -> 사진 1
-            intro_paras = group_paragraphs(extract_sents(lines[:1])[:2])
-            for p in intro_paras:
-                out_lines.extend([p, ""])
+            # 핵심 요약 3줄을 맨 앞에: 일반인 독자가 한눈에 핵심을 파악하게
+            key_sents = pick_key_sentences(lines)
+            if key_sents:
+                out_lines.append("핵심 요약")
+                for ks in key_sents:
+                    out_lines.extend([f"• {ks}", ""])
 
             out_lines.extend([f"[이미지: {downloaded_imgs[0]}]", ""])
 
-            # 섹션 1: 동적 소제목 + 3~4문장(2문단) -> 사진 2
-            sec1_sents = extract_sents(lines[1:4])[:4]
+            # 섹션 1: 동적 소제목 + 최대 3문장(한 문장씩 한 문단) -> 사진 2
+            # 소제목 앞 '##' 제거: 당근 글에는 '##'가 그대로 노출됨
+            sec1_sents = extract_sents(lines[1:4])[:3]
             if sec1_sents:
-                out_lines.extend(["", f"## [{sub1}]", ""])
+                out_lines.extend(["", f"[{sub1}]", ""])
                 for p in group_paragraphs(sec1_sents):
                     out_lines.extend([p, ""])
                 if len(downloaded_imgs) >= 2:
                     out_lines.extend([f"[이미지: {downloaded_imgs[1]}]", ""])
 
-            # 섹션 2: 동적 소제목 + 3~4문장(2문단) -> 사진 3
-            sec2_sents = extract_sents(lines[4:8])[:4]
+            # 섹션 2: 동적 소제목 + 최대 3문장(한 문장씩 한 문단) -> 사진 3
+            sec2_sents = extract_sents(lines[4:8])[:3]
             if sec2_sents:
-                out_lines.extend(["", f"## [{sub2}]", ""])
+                out_lines.extend(["", f"[{sub2}]", ""])
                 for p in group_paragraphs(sec2_sents):
                     out_lines.extend([p, ""])
                 if len(downloaded_imgs) >= 3:
