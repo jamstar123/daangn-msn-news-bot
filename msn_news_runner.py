@@ -339,6 +339,8 @@ def to_banmal(sentences: list[str]) -> list[str]:
         def _da_to_banmal(m):
             stem = m.group(1)
             parts = _syllable_parts(stem[-1])
+            if parts and parts[2] == 20:  # 종성 ㅆ (과거형: 봤다→봤어, 났다→났어, 갔다→갔어)
+                return stem + "어."
             if parts and parts[2] == 4:  # 종성 ㄴ (현재형 표지)
                 base = stem[:-1] + _compose(parts[0], parts[1], 0)
                 if base.endswith(("나", "가", "와", "봐", "줘")):
@@ -351,8 +353,14 @@ def to_banmal(sentences: list[str]) -> list[str]:
                 return _stem_plus_ending(base) + "."
             return _stem_plus_ending(stem) + "."
         s = re.sub(r"([가-힣]+)다\.", _da_to_banmal, s)
-        # 문장 중간 'V-다,' → 'V-아/어,' 도 동일 처리
-        s = re.sub(r"([가-힣]+)다,", lambda m: _stem_plus_ending(m.group(1)) + ",", s)
+        # 문장 중간 'V-다,' → 'V-아/어,' 도 동일 처리 (과거형 ㅆ받침은 무조건 '어,')
+        def _da_comma_to_banmal(m):
+            stem = m.group(1)
+            parts = _syllable_parts(stem[-1])
+            if parts and parts[2] == 20:
+                return stem + "어,"
+            return _stem_plus_ending(stem) + ","
+        s = re.sub(r"([가-힣]+)다,", _da_comma_to_banmal, s)
         out.append(s)
     return out
 
@@ -864,3 +872,4 @@ if __name__ == "__main__":
             img_p = (ms_file.parent / item_val).resolve()
             if img_p.exists():
                 shutil.move(str(img_p), str(PUB_DIR / img_p.name))
+
