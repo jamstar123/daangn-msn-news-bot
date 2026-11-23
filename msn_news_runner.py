@@ -14,6 +14,7 @@ MSN 코리아 실시간 고클릭 뉴스 수집·요약 및 당근 카페 자동
   인물/교육=인물+행동+결과
 """
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -541,13 +542,18 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
 
             def detect_genre(title_text: str, body_text: str) -> str:
                 """장르 판정 — 제목 우선, 제목에 단서가 없으면 본문으로.
-                '돈'은 본문에 자주 등장하므로 연예·건강보다 뒤에 둔다."""
+                '돈'은 본문에 자주 등장하므로 연예·건강보다 뒤에 둔다.
+                '독립운동' 같은 사회 운동은 건강 '운동'이 아님 — 판정 전에 지운다.
+                '정형돈' 같은 이름 속 '돈', 장소로만 나온 '아파트'는 돈 장르가 아니다."""
+                MOVEMENTS = r"독립운동|민주화운동|노동운동|시민운동|학생운동|여성운동|환경운동|사회운동|민족운동|인권운동"
+                title_text = re.sub(MOVEMENTS, " ", title_text)
+                body_text = re.sub(MOVEMENTS, " ", body_text)
                 GENRES = [
-                    ("ent", r"결혼|이혼|열애|배우|가수|방송|연예|아들|딸|근황"),
-                    ("health", r"건강|혈당|다이어트|음식|운동|암|병원|의사|수면|비만|라면"),
+                    ("ent", r"결혼|이혼|열애|배우|가수|방송|연예|근황"),
+                    ("health", r"건강|혈당|다이어트|음식(?!점)|운동|암(?![살시장기호시울흑초])|병원|의사|수면|비만|라면"),
                     ("phone", r"스마트폰|폰|게임|공부|수능|성적|학교|학생"),
-                    ("money", r"월급|연봉|돈|통장|빚|상속|부동산|아파트|주식|물가|지원금|세금|금리"),
-                    ("accident", r"사고|사건|경찰|수사|폭로|논란|피해|사기|숨진|참사"),
+                    ("money", r"월급|연봉|(?<![가-힣])돈|통장|빚|상속|부동산|주식|물가|지원금|세금|금리|재산|연금|생활비|매매|전세|월세|분양|시세|억(?!울)"),
+                    ("accident", r"사고|사건|경찰|수사|폭로|논란|피해|사기|숨진|숨졌|숨져|숨지|사망|살해|살인|피격|추락|참사"),
                 ]
                 for name, pat in GENRES:
                     if re.search(pat, title_text):
@@ -557,23 +563,167 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                         return name
                 return "general"
 
-            def pick_subheadings(title_text: str, body_text: str) -> tuple[str, str]:
+            # --- 본문에서 주제어 추출 (소제목·마무리에 본문 내용을 반영) ---
+            # 2026-11-23 사용자 지적: 고정 소제목('그래서 뭐가 달라졌을까')과
+            # 고정 마무리('한 번쯤 생각해보는 건 어때?')가 모든 글에 반복돼 부자연스러움.
+            # 소제목·마무리는 본문을 읽고(가장 자주 나오는 내용어) 그 글에 맞게 만든다.
+            TOPIC_STOPWORDS = {
+                "이번", "당시", "오늘", "현재", "최근", "지난", "다음", "이날", "당일",
+                "올해", "작년", "내년", "사람", "사람들", "것", "수", "경우", "문제",
+                "상황", "결과", "이유", "방법", "내용", "이야기", "소식", "기사", "보도",
+                "발표", "주장", "설명", "분석", "조사", "연구", "설문", "통계", "자료",
+                "현장", "관계자", "전문가", "당국", "이후", "이전", "처음", "마지막",
+                "전체", "부분", "모두", "각각", "또한", "하지만", "그리고", "그런데",
+                "그래서", "이것", "그것", "저것", "무엇", "어디", "언제", "어떻게", "왜",
+                "무슨", "어떤", "어느", "여러", "다양한", "많은", "적은", "큰", "작은",
+                "새로운", "중요한", "필요한", "가능한", "지금", "여기", "거기", "저기",
+                "그날", "그때", "이때", "그동안", "동안", "사이", "가운데", "중", "내",
+                "외", "상", "하", "전", "후", "앞", "뒤", "위", "아래", "옆", "쪽", "곳",
+                "데", "곳곳", "일부", "대부분", "절반", "하나", "둘",
+                # 너무 흔해 주제어가 못 되는 말 ('것으로'→'것으' 같은 조사 제거 잔재 포함)
+                "사건", "사고", "발생", "경위", "원인", "전말", "것으", "수으", "데으",
+                "기준", "남성", "여성", "기자",
+                # 시간·요일 말 ('오전 사건' 같은 시간어가 주제어로 뽑히는 것을 막음)
+                "오전", "오후", "아침", "점심", "저녁", "밤", "새벽", "낮",
+                "주말", "평일", "어제", "내일", "모레", "그제",
+                "지난주", "이번주", "다음주", "지난달", "이번달", "다음달",
+                "월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일",
+                "분쯤", "시쯤", "쯤", "분", "초", "시간", "년도",
+                "개월", "연간", "월간", "주간", "일주일", "한달", "일년",
+                "하루", "이틀", "사흘", "나흘",
+                # 보도 매체명 ('뉴시스에 따르면' 같은 출처 언급이 주제어로 뽑히는 것을 막음)
+                "뉴시스", "연합뉴스", "조선일보", "중앙일보", "동아일보", "한국경제",
+                "매일경제", "서울경제", "헤럴드경제", "머니투데이", "이데일리",
+                "파이낸셜뉴스", "아이뉴스24", "YTN", "KBS", "MBC", "SBS", "JTBC",
+                "TV조선", "채널A", "MBN", "오마이뉴스", "한겨레", "경향신문",
+                "국민일보", "세계일보", "문화일보", "스포츠조선", "스포츠동아",
+                "스포츠서울", "OSEN", "뉴스엔", "스타뉴스", "엑스포츠뉴스",
+                "MHN스포츠", "위키트리", "뷰어스", "리포테라", "코메디닷컴",
+                "헬스조선", "베이비뉴스", "경기일보", "스포티비뉴스", "아시아경제",
+                "이코노미스트", "머니투데이방송", "MTN", "Chosunbiz", "연합뉴스TV",
+                "한국일보", "서울신문", "데일리안", "노컷뉴스", "쿠키뉴스", "헤럴드",
+                "일간스포츠", "뉴데일리", "미디어오늘", "프레시안", "시사저널",
+                "KBC광주방송", "진일보", "전남일보", "케이트렌디뉴스", "SPOTV",
+            }
+            PARTICLES = ("에서", "에게", "한테", "부터", "까지", "보다", "처럼", "같이",
+                         "만큼", "으로", "이나", "로", "와", "과", "의", "에", "이", "가", "은",
+                         "는", "을", "를", "도", "만", "하고", "이랑", "랑", "이다", "이야", "나", "서")
+            VERB_TAILS = ("했", "됐", "있", "없", "같", "싶", "하", "되", "보", "다", "요",
+                          "어", "아", "지", "고", "면", "서", "대", "래", "네", "데", "던")
+            # 흔한 한 글자 명사 — '돈이'(돈+조사)와 '유이'(그 자체가 이름)를 구분하는 데 쓴다
+            ONE_CHAR_NOUNS = {"돈", "폰", "집", "차", "술", "밥", "물", "불", "꽃", "별",
+                              "달", "해", "산", "강", "눈", "귀", "코", "입", "손", "발",
+                              "몸", "맘", "꿈", "길", "빛", "봄", "약", "독", "칼", "총",
+                              "배", "떡", "빵", "국", "김", "돼", "소", "말", "개"}
+
+            def extract_topic(text: str, exclude: set | None = None, boost_text: str = "") -> str | None:
+                """본문에서 가장 자주 나오는 내용어(2~6자 명사)를 주제어로 뽑는다.
+                제목에 나온 말은 가산점(+2)을 준다 — 제목의 주어가 글의 진짜 주제인 경우가 많아서."""
+                stop = TOPIC_STOPWORDS | (exclude or set())
+                counts: dict[str, int] = {}
+
+                def add_tokens(t: str, weight: int) -> None:
+                    for tok in re.findall(r"[가-힣]+", t):
+                        w = tok
+                        for p in PARTICLES:
+                            if w.endswith(p) and len(w) - len(p) >= 2:
+                                w = w[: -len(p)]
+                                break
+                        # 2자 토큰이 조사로 끝나는 경우: 앞 한 글자가 흔한 명사면
+                        # 명사+조사('돈이')라서 버리고, 아니면 그 자체가 단어('유이')라서 둔다
+                        if len(w) == 2 and any(w.endswith(p) for p in PARTICLES):
+                            if w[0] in ONE_CHAR_NOUNS:
+                                continue
+                        if not (2 <= len(w) <= 6):
+                            continue
+                        if w in stop:
+                            continue
+                        if w.endswith(VERB_TAILS):
+                            continue
+                        counts[w] = counts.get(w, 0) + weight
+
+                add_tokens(text, 1)
+                if boost_text:
+                    add_tokens(boost_text, 2)
+                if not counts:
+                    return None
+                return max(counts.items(), key=lambda kv: kv[1])[0]
+
+            def pick_subheadings(title_text: str, body_text: str, sec1_text: str = "", sec2_text: str = "") -> tuple[str, str]:
+                """소제목 2개 — 각 섹션 본문에서 주제어를 뽑아 그 글에 맞게 만든다.
+                고정 문구('그래서 뭐가 달라졌을까' 등)는 절대 쓰지 않는다."""
                 genre = detect_genre(title_text, body_text)
-                return {
-                    "health": ("뜻밖의 음식 3가지", "이렇게 먹으면 덜 해롭대"),
-                    "money": ("계산해보면 이만큼", "집값이 아니라 쓸 수 있는 돈"),
-                    "ent": ("화제가 된 진짜 이유", "그래서 뭐가 달라졌을까"),
-                    "accident": ("사건의 전말을 들여다보니", "앞으로 어떻게 흘러갈까"),
-                    "phone": ("1~2주 더 공부한 효과", "그래서 뭐가 달라졌을까"),
-                }.get(genre, ("조금 더 자세히 들여다보면", "그래서 뭐가 달라졌을까"))
+                # 소제목1은 섹션1 본문의 주제어, 소제목2는 섹션2 본문의 주제어로
+                # (제목에 나온 말은 가산점 — 제목의 주어가 글의 진짜 주제인 경우가 많음)
+                topic = (extract_topic(sec1_text, boost_text=title_text)
+                         or extract_topic(body_text, boost_text=title_text)
+                         or extract_topic(title_text)) if sec1_text else (
+                         extract_topic(body_text, boost_text=title_text)
+                         or extract_topic(title_text))
+                topic2 = extract_topic(sec2_text, exclude={topic} if topic else None) if sec2_text else None
+                if not topic2:
+                    topic2 = extract_topic(body_text, exclude={topic} if topic else None)
+                variant = int(hashlib.md5(title_text.encode()).hexdigest()[:2], 16) % 3
+
+                if topic:
+                    if genre == "ent":
+                        sub1_opts = [f"{topic} 이야기, 더 들어보면",
+                                     f"{topic}에 대해 더 알아보면",
+                                     f"{topic}, 자세히 들여다보면"]
+                    elif genre == "accident":
+                        sub1_opts = [f"{topic} 사건, 무슨 일이 있었을까",
+                                     f"{topic} 사건의 전말",
+                                     f"{topic}에 대해 더 알아보면"]
+                    elif genre == "health" and re.search(r"망가|위험|조심|문제|안 좋|나쁘|금지|피해야|먹지 마", title_text + body_text):
+                        sub1_opts = [f"{topic}, 왜 조심해야 할까",
+                                     f"{topic}이 몸에 안 좋은 이유",
+                                     f"{topic}에 대해 더 알아보면"]
+                    else:
+                        sub1_opts = [f"{topic}에 대해 더 알아보면",
+                                     f"{topic}, 자세히 들여다보면",
+                                     f"{topic} 얘기, 조금 더 들어보면"]
+                    if topic2:
+                        sub2_opts = [f"{topic2} 얘기까지 들어보면",
+                                     f"{topic2}에 대해 더 알아보면",
+                                     f"{topic2} 얘기, 조금 더"]
+                    else:
+                        sub2_opts = ["조금 더 들여다보면", "알려진 건 여기까지", "더 알아보면"]
+                else:
+                    sub1_opts = ["자세히 들여다보면", "더 알아보면", "조금 더 들어보면"]
+                    sub2_opts = ["알려진 건 여기까지", "조금 더 들여다보면", "더 알아보면"]
+                sub1, sub2 = sub1_opts[variant], sub2_opts[variant]
+                if sub1 == sub2:
+                    sub2 = sub2_opts[(variant + 1) % 3]
+                return sub1, sub2
 
             def closing_question(title_text: str, body_text: str) -> str:
+                """마무리 한 줄 — 장르·주제별로 돌려 쓴다.
+                '한 번쯤 생각해보는 건 어때?' 같은 고정 마무리는 모든 글에 쓰지 않는다."""
                 genre = detect_genre(title_text, body_text)
-                return {
-                    "health": "오늘부터 해보는 건 어때?",
-                    "money": "지금 가진 돈, 계산이 끝나 있어?",
-                    "phone": "스마트폰, 하루만이라도 줄여보는 건 어때?",
-                }.get(genre, "한 번쯤 생각해보는 건 어때?")
+                topic = extract_topic(body_text, boost_text=title_text) or extract_topic(title_text)
+                variant = int(hashlib.md5(title_text.encode()).hexdigest()[2:4], 16) % 3
+                t = f"이 {topic} 얘기, " if topic else "이 얘기, "
+                pools = {
+                    "health": ["오늘부터 한 가지라도 바꿔보는 건 어때?",
+                               f"{t}어떻게 들었어?",
+                               "너도 한 번 체크해보는 건 어때?"],
+                    "money": ["지금 가진 돈, 한 번 계산해보는 건 어때?",
+                              f"{t}어떻게 들었어?",
+                              "너는 이 계산, 어떻게 생각해?"],
+                    "ent": [f"{t}어떻게 들었어?",
+                            "너는 이 이야기 어떻게 생각해?",
+                            "이 소식, 친구한테도 해줄래?"],
+                    "accident": ["이 사건, 어떻게 흘러갈까?",
+                                 f"{t}어떻게 들었어?",
+                                 "너는 이 소식 어떻게 들었어?"],
+                    "phone": ["스마트폰, 하루만이라도 줄여보는 건 어때?",
+                              f"{t}어떻게 들었어?",
+                              "너는 하루에 폰을 얼마나 봐?"],
+                }
+                pool = pools.get(genre, [f"{t}어떻게 들었어?",
+                                         "너는 어떻게 생각해?",
+                                         "이런 일, 주변에서도 본 적 있어?"])
+                return pool[variant]
 
             def trim_title(t: str, max_len: int = 48) -> str:
                 t = re.sub(r"\s+", " ", t).strip()
@@ -588,9 +738,6 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 clean_title = trim_title(re.sub(r"\[[^\]]+\]", "", title))
             if not sources_line:
                 sources_line = f"출처: {provider} (MSN 뉴스)"
-
-            sub1, sub2 = pick_subheadings(clean_title, " ".join(lines))
-            closing = closing_question(clean_title, " ".join(lines))
 
             # 본문: 도입 2문장 + 섹션1 (2~3문장) + 섹션2 (2문장) = 최대 7문장, ~400자
             # '핵심 요약' 불릿 없음. 문단은 2~4문장씩 묶음. 반말. 볼드 소제목.
@@ -623,6 +770,12 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                     body_chars -= len(sec2_sents.pop())
                 while body_chars > 420 and sec1_sents:
                     body_chars -= len(sec1_sents.pop())
+
+            # 소제목·마무리는 실제로 글에 들어가는 문장(도입+섹션1+섹션2)을 읽고 그 글에 맞게 만든다
+            # (버려지는 문장까지 쓰면 장르가 엉뚱하게 잡힘 — 2026-11-23 야구 글에 폰 마무리 붙은 사례)
+            used_text = " ".join(intro_sents + sec1_sents + sec2_sents)
+            sub1, sub2 = pick_subheadings(clean_title, used_text, " ".join(sec1_sents), " ".join(sec2_sents))
+            closing = closing_question(clean_title, used_text)
 
             out_lines = [
                 f"제목: {clean_title}",
