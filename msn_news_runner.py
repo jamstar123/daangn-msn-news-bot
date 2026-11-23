@@ -794,14 +794,17 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
             ]
             # 도입 (2문장 한 문단)
             out_lines.extend([" ".join(intro_sents), ""])
-            # 섹션 1: 볼드 소제목 + 문단
+            # 대소제목 ｢...｣ + 사진 2 + ○ 소제목 1 + 문단
             if sec1_sents:
-                out_lines.extend([f"**｢{sub1}｣**", " ".join(sec1_sents), ""])
+                out_lines.extend([f"**｢{sub1}｣**", ""])
                 if len(downloaded_imgs) >= 2:
                     out_lines.extend([f"[이미지: {downloaded_imgs[1]}]", ""])
-            # 섹션 2: 볼드 소제목 + 문단
+                out_lines.extend([f"**○ {sub1}**" if len(sec2_sents) == 0 else f"**○ 핵심부터 짚어보면**", " ".join(sec1_sents), ""])
+            # 사진 3 + ○ 소제목 2 + 문단
             if sec2_sents:
-                out_lines.extend([f"**｢{sub2}｣**", " ".join(sec2_sents), ""])
+                if len(downloaded_imgs) >= 3:
+                    out_lines.extend([f"[이미지: {downloaded_imgs[2]}]", ""])
+                out_lines.extend([f"**○ {sub2}**", " ".join(sec2_sents), ""])
             # 마무리 질문 한 줄 + 출처 맨 끝
             out_lines.extend(["", closing, "", sources_line])
 
