@@ -145,18 +145,24 @@ def pick_best_title(candidates: list[dict], msn_title: str = "") -> str | None:
         title = (c.get("title") or "").strip()
         if not title or len(title) < 10 or len(title) > 60:
             continue
-        # 관련성: 원문 핵심 토큰을 하나라도 포함해야 함 (원문 제목 자체는 항상 통과)
+        # 관련성: 원문 핵심 토큰을 공유해야 같은 주제 기사로 인정
         shared = 0
         if key_tokens and title != msn_title:
             shared = sum(1 for tok in key_tokens if tok in title)
-            if shared < 1:
+            min_req = 2 if len(key_tokens) >= 3 else 1
+            if shared < min_req:
                 continue
         elif key_tokens and title == msn_title:
-            shared = len(key_tokens)
-        score = shared * 15  # 관련성 가산점
+            shared = min(len(key_tokens), 2)
+        # 관련성 가산점은 최대 +20으로 상한을 두어, 타 매체(헬스조선·매일경제 등)의
+        # 클릭률 높은 제목("딱 두 가지만" 등)이 공정하게 원문 제목을 이길 수 있게 함
+        score = min(shared, 2) * 10
         for pattern, pts in TITLE_SIGNALS:
             if re.search(pattern, title):
                 score += pts
+        # 따옴표 인용 훅("...", '...') + 구체적 숫자 조합에 가산점
+        if re.search(r"[“\"‘'].{3,20}[”\"’']", title):
+            score += 12
         if title.endswith(("…", "...")) and len(title) < 20:
             score -= 8
         if score > best_score:
@@ -164,7 +170,7 @@ def pick_best_title(candidates: list[dict], msn_title: str = "") -> str | None:
     return best
 
 
-def enrich_topic(msn_title: str, msn_provider: str, max_sources: int = 5):
+def enrich_topic(msn_title: str, msn_provider: str, max_sources: int = 8):
     """다중출처 종합 — (최고 클릭 제목 or None, 출처 한 줄 or None).
     RSS 실패·타 매체 0건이면 (None, None) → 기존 단일 출처 흐름 그대로."""
     query = extract_search_query(msn_title)
