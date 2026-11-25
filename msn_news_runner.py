@@ -689,11 +689,9 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 return max(counts.items(), key=lambda kv: kv[1])[0]
 
             def pick_subheadings(title_text: str, body_text: str, sec1_text: str = "", sec2_text: str = "") -> tuple[str, str]:
-                """소제목 2개 — 각 섹션 본문에서 주제어를 뽑아 그 글에 맞게 만든다.
-                고정 문구('그래서 뭐가 달라졌을까' 등)는 절대 쓰지 않는다."""
-                genre = detect_genre(title_text, body_text)
-                # 소제목1은 섹션1 본문의 주제어, 소제목2는 섹션2 본문의 주제어로
-                # (제목에 나온 말은 가산점 — 제목의 주어가 글의 진짜 주제인 경우가 많음)
+                """소제목 2개 — 한 단어. 각 섹션 본문의 주제어 그 자체.
+                2026-11-25 사용자 지시: '…에 대해 더 알아보면' 같은 긴 문구는
+                어색해서 한 단어로 바꿈. 주제어가 없으면 '핵심'으로 폴백."""
                 topic = (extract_topic(sec1_text, boost_text=title_text)
                          or extract_topic(body_text, boost_text=title_text)
                          or extract_topic(title_text)) if sec1_text else (
@@ -702,37 +700,10 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 topic2 = extract_topic(sec2_text, exclude={topic} if topic else None) if sec2_text else None
                 if not topic2:
                     topic2 = extract_topic(body_text, exclude={topic} if topic else None)
-                variant = int(hashlib.md5(title_text.encode()).hexdigest()[:2], 16) % 3
-
-                if topic:
-                    if genre == "ent":
-                        sub1_opts = [f"{topic} 이야기, 더 들어보면",
-                                     f"{topic}에 대해 더 알아보면",
-                                     f"{topic}, 자세히 들여다보면"]
-                    elif genre == "accident":
-                        sub1_opts = [f"{topic} 사건, 무슨 일이 있었을까",
-                                     f"{topic} 사건의 전말",
-                                     f"{topic}에 대해 더 알아보면"]
-                    elif genre == "health" and re.search(r"망가|위험|조심|문제|안 좋|나쁘|금지|피해야|먹지 마", title_text + body_text):
-                        sub1_opts = [f"{topic}, 왜 조심해야 할까",
-                                     f"{topic}이 몸에 안 좋은 이유",
-                                     f"{topic}에 대해 더 알아보면"]
-                    else:
-                        sub1_opts = [f"{topic}에 대해 더 알아보면",
-                                     f"{topic}, 자세히 들여다보면",
-                                     f"{topic} 얘기, 조금 더 들어보면"]
-                    if topic2:
-                        sub2_opts = [f"{topic2} 얘기까지 들어보면",
-                                     f"{topic2}에 대해 더 알아보면",
-                                     f"{topic2} 얘기, 조금 더"]
-                    else:
-                        sub2_opts = ["조금 더 들여다보면", "알려진 건 여기까지", "더 알아보면"]
-                else:
-                    sub1_opts = ["자세히 들여다보면", "더 알아보면", "조금 더 들어보면"]
-                    sub2_opts = ["알려진 건 여기까지", "조금 더 들여다보면", "더 알아보면"]
-                sub1, sub2 = sub1_opts[variant], sub2_opts[variant]
+                sub1 = topic or "핵심"
+                sub2 = topic2 or "핵심"
                 if sub1 == sub2:
-                    sub2 = sub2_opts[(variant + 1) % 3]
+                    sub2 = "더보기"
                 return sub1, sub2
 
             def closing_question(title_text: str, body_text: str) -> str:
@@ -845,7 +816,7 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 out_lines.extend([f"**｢{sub1}｣**", ""])
                 if len(downloaded_imgs) >= 2:
                     out_lines.extend([f"[이미지: {downloaded_imgs[1]}]", ""])
-                out_lines.extend([f"**○ {sub1}**" if len(sec2_sents) == 0 else f"**○ 핵심부터 짚어보면**", " ".join(sec1_sents), ""])
+                out_lines.extend([f"**○ {sub1}**" if len(sec2_sents) == 0 else f"**○ 핵심**", " ".join(sec1_sents), ""])
             # 사진 3 + ○ 소제목 2 + 문단
             if sec2_sents:
                 if len(downloaded_imgs) >= 3:
