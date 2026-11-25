@@ -90,6 +90,36 @@ def http_get_json(url: str) -> dict:
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
+def _perceptual_hash(img_bytes: bytes) -> int | None:
+    """평균 해시(aHash): 이미지를 8x8 그레이스케일로 줄여 64비트 해시를 만든다.
+    2026-11-26 중복 사진 버그 수정 — SHA256은 바이트가 같아야 잡히는데, MSN은
+    같은 사진을 서로 다른 entity ID(URL)로, 조금씩 다르게 인코딩해서 준다.
+    그래서 SHA256으로는 못 잡고, 눈으로 봐야 같은 사진인 걸 알 수 있다.
+    aHash는 크기·압축이 달라도 같은 사진이면 같은 해시가 나온다.
+    Pillow가 없으면 None을 돌려주고 SHA256만으로 검사한다."""
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        return None
+    try:
+        im = Image.open(io.BytesIO(img_bytes)).convert("L").resize((8, 8))
+        px = list(im.getdata())
+        avg = sum(px) / len(px)
+        h = 0
+        for i, v in enumerate(px):
+            if v >= avg:
+                h |= (1 << i)
+        return h
+    except Exception:
+        return None
+
+
+def _hamming(a: int, b: int) -> int:
+    """두 해시의 해밍 거리 — 다른 비트 수. 0이면 같은 사진."""
+    return bin(a ^ b).count("1")
+
+
 def clean_html_text(raw_html: str) -> str:
     if not raw_html:
         return ""
@@ -538,10 +568,15 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
             txt_name = f"news_{num_str}_{cid}.txt"
             txt_path = QUEUE_DIR / txt_name
 
-            # 기사 내 이미지 + 관련 기사 보충 이미지 최대 3장까지 다운로드 (SHA256 해시로 동일 사진 100% 중복 차단)
+            # 기사 내 이미지 + 관련 기사 보충 이미지 최대 3장까지 다운로드.
+            # 중복 차단 2단: ① SHA256(바이트 완전 동일) ② 지각 해시(눈으로 같은 사진).
+            # SHA256만으론 부족하다 — MSN이 같은 사진을 서로 다른 URL로,
+            # 조금씩 다르게 인코딩해서 주기 때문이다 (2026-11-26 서경석·유연석·이승환 글에서
+            # 1·2번 이미지가 같은 사진인 채로 발행됨). 지각 해시는 해밍 거리 ≤5면 중복으로 본다.
             import hashlib
             downloaded_imgs = []
             seen_hashes = set()
+            seen_phashes: list[int] = []
             for u in unique_img_urls:
                 if len(downloaded_imgs) >= 3:
                     break
@@ -557,7 +592,13 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                     h = hashlib.sha256(img_bytes).hexdigest()
                     if h in seen_hashes:
                         continue
+                    ph = _perceptual_hash(img_bytes)
+                    if ph is not None and any(_hamming(ph, prev) <= 5 for prev in seen_phashes):
+                        print(f"  [중복 사진 제외] {u.split('/')[-1]} (지각 해시 거리 ≤5)")
+                        continue
                     seen_hashes.add(h)
+                    if ph is not None:
+                        seen_phashes.append(ph)
                     iname = f"news_{num_str}_{cid}_{len(downloaded_imgs)+1}.jpg"
                     (QUEUE_DIR / iname).write_bytes(img_bytes)
                     downloaded_imgs.append(iname)
