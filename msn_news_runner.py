@@ -58,6 +58,18 @@ RSS_STOPWORDS = {
     "뉴스", "속보", "단독", "오늘", "최근", "관련", "기자", "사진", "영상",
     "이슈", "화제", "논란", "충격", "공개", "밝혀", "전해", "주목",
 }
+# 제목·본문 불일치 방지용 일반어 — 인물·주제어가 아니라 어떤 기사에도
+# 붙는 말이라, 공유 토큰으로 세면 다른 사람 기사가 같은 주제로 둔갑한다.
+# 실례: 미노 몬타 본문에 '송해 별세' 제목이 붙음 (2026-11-24 19:52 KST
+# 발행, postId 31196885, 원고 news_029_AA2i1sti.txt). '별세·사망·가족사·
+# 상속·자녀' 같은 일반어 2개만 공유해도 min_req를 통과하고, '향년 95세'의
+# 숫자 가산점(+15)이 원문 제목을 이겼다.
+TITLE_GENERIC_TOKENS = {
+    "별세", "사망", "향년", "상속", "가족", "가족사", "재조명", "자녀",
+    "장남", "장녀", "유족", "고인", "부고", "추모", "애도",
+    "사건", "사고", "논란", "이슈", "화제", "공개", "밝혀", "전해",
+    "결과", "이유", "지금", "현재",
+}
 # 클릭 점수: 구체적 숫자·결과 + 궁금증 후킹 + '?' — 말줄임표로 잘린 제목 감점
 TITLE_SIGNALS = [
     (r"\d+\s*(kg|㎏|살|세|억|만\s*원|%)", 15),
@@ -126,7 +138,7 @@ def search_google_news_rss(query: str, max_results: int = 8) -> list[dict]:
     return out
 
 
-def pick_best_title(candidates: list[dict], msn_title: str = "") -> str | None:
+def pick_best_title(candidates: list[dict], msn_title: str = "", body_text: str = "") -> str | None:
     """모든 매체 제목 중 클릭 점수가 가장 높은 원본 헤드라인 1개.
     원문 제목과 핵심 토큰(인물·주제어)을 하나도 공유하지 않는 제목은 제외 —
     관련은 있지만 주제가 다른 기사(예: 이시원 기사에 6월 모평 제목)가
@@ -138,13 +150,23 @@ def pick_best_title(candidates: list[dict], msn_title: str = "") -> str | None:
     if msn_title:
         key_tokens = {
             w for w in re.findall(r"[가-힣]{2,}", msn_title)
-            if w not in RSS_STOPWORDS
+            if w not in RSS_STOPWORDS and w not in TITLE_GENERIC_TOKENS
         }
     best, best_score = None, -10**9
     for c in candidates:
         title = (c.get("title") or "").strip()
         if not title or len(title) < 10 or len(title) > 60:
             continue
+        # 본문 대조: 후보 제목의 고유 토큰(일반어 제외)이 본문에 하나도
+        # 안 나오면 다른 사람/다른 사건 기사 제목이다. 원문 제목은 예외.
+        # 고유 토큰이 하나도 없는 제목(예: '이렇게 먹으면 큰일 난다')은
+        # 대조할 게 없어 그대로 둔다. 본문에 안 맞는 제목은 탈락하고,
+        # 전부 탈락하면 None을 돌려줘 원문 제목으로 폴백한다.
+        if body_text and title != msn_title:
+            distinct = [w for w in re.findall(r"[가-힣]{2,}", title)
+                        if w not in RSS_STOPWORDS and w not in TITLE_GENERIC_TOKENS]
+            if distinct and not any(w in body_text for w in distinct):
+                continue
         # 관련성: 원문 핵심 토큰을 공유해야 같은 주제 기사로 인정
         shared = 0
         if key_tokens and title != msn_title:
@@ -170,7 +192,7 @@ def pick_best_title(candidates: list[dict], msn_title: str = "") -> str | None:
     return best
 
 
-def enrich_topic(msn_title: str, msn_provider: str, max_sources: int = 8):
+def enrich_topic(msn_title: str, msn_provider: str, max_sources: int = 8, body_text: str = ""):
     """다중출처 종합 — (최고 클릭 제목 or None, 출처 한 줄 or None).
     RSS 실패·타 매체 0건이면 (None, None) → 기존 단일 출처 흐름 그대로."""
     query = extract_search_query(msn_title)
@@ -181,7 +203,7 @@ def enrich_topic(msn_title: str, msn_provider: str, max_sources: int = 8):
     used_sources = [msn_provider] + [r["source"] for r in others[:max_sources - 1]]
     used_sources = list(dict.fromkeys(used_sources))
     all_titles = [{"title": msn_title}] + others
-    best_title = pick_best_title(all_titles, msn_title=msn_title)
+    best_title = pick_best_title(all_titles, msn_title=msn_title, body_text=body_text)
     sources_line = "출처: " + "·".join(used_sources) + " (MSN 뉴스)"
     return best_title, sources_line
 
@@ -748,7 +770,7 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 return t if len(t) <= max_len else t[:max_len].strip()
 
             # --- 다중출처 제목·출처 (RSS 실패 시 단일 출처로 폴백) ---
-            best_title, sources_line = enrich_topic(title, provider)
+            best_title, sources_line = enrich_topic(title, provider, body_text=raw_text)
             if best_title:
                 clean_title = trim_title(best_title)
             else:
@@ -791,6 +813,21 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
             # 소제목·마무리는 실제로 글에 들어가는 문장(도입+섹션1+섹션2)을 읽고 그 글에 맞게 만든다
             # (버려지는 문장까지 쓰면 장르가 엉뚱하게 잡힘 — 2026-11-23 야구 글에 폰 마무리 붙은 사례)
             used_text = " ".join(intro_sents + sec1_sents + sec2_sents)
+            # 제목·발췌본 대조 (2026-11-25): 제목의 고유 토큰이 실제로
+            # 들어가는 발췌본(used_text)에 안 맞으면, 제목과 본문이
+            # 다른 사건이다. 전체 본문 기준 패치로는 안 잡히는 경우 —
+            # 긴 시리즈 특집에서 제목은 뒤쪽 사건, 발췌본은 앞쪽 사건인
+            # 경우 — 를 막기 위해 이 기사를 아예 건너뛴다. 고유 토큰이
+            # 하나도 없는 제목은 대조할 게 없어 그대로 둔다. '여성' 같은
+            # 흔한 말 1개만 겹치는 건 다른 사건일 수 있으니, 토큰이 2개
+            # 이상이면 2개 이상이 발췌본에 나와야 통과한다.
+            _title_tokens = [w for w in re.findall(r"[가-힣]{2,}", clean_title)
+                             if w not in RSS_STOPWORDS and w not in TITLE_GENERIC_TOKENS]
+            _hits = [w for w in _title_tokens if w in used_text]
+            _need = min(2, len(_title_tokens))
+            if _title_tokens and len(_hits) < _need:
+                print(f"제목·발췌본 불일치로 건너뜀: {clean_title} / {cid} (일치 {_hits})")
+                continue
             sub1, sub2 = pick_subheadings(clean_title, used_text, " ".join(sec1_sents), " ".join(sec2_sents))
             closing = closing_question(clean_title, used_text)
 
