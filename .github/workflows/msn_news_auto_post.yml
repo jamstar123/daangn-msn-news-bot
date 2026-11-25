@@ -22,6 +22,9 @@ jobs:
         with:
           python-version: '3.10'
 
+      - name: Pillow 설치 (중복 사진 지각 해시용)
+        run: pip install Pillow
+
       - name: MSN 고클릭 뉴스 수집·요약 및 당근 카페 발행
         env:
           DAANGN_COOKIE: ${{ secrets.DAANGN_COOKIE }}
