@@ -120,6 +120,36 @@ def _hamming(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
 
 
+USED_PHOTOS_PATH = BASE_DIR / "manuscripts" / "used_photos.json"
+
+
+def _load_used_photos() -> list[dict]:
+    """이전에 발행한 글의 사진 기록을 읽는다. 없으면 빈 목록.
+    2026-11-27 패치: 글 간 사진 재사용 방지 — 션 글 3번째 사진이 전날
+    윤은혜 글 사진과 똑같은 파일이었던 문제 (postId 31311736, 2026-11-26).
+    글 안 중복은 지각 해시로 막히지만, 이전 글에 쓴 사진은 기억하지 못했다."""
+    try:
+        if USED_PHOTOS_PATH.exists():
+            data = json.loads(USED_PHOTOS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data
+    except Exception:
+        pass
+    return []
+
+
+def _save_used_photos(records: list[dict]) -> None:
+    """사진 기록 저장 — 최근 30일치만 유지, 최대 60건(20편 x 3장)."""
+    from datetime import datetime, timedelta, timezone
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).date().isoformat()
+    records = [r for r in records if r.get("date", "") >= cutoff]
+    records = records[-60:]
+    USED_PHOTOS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    USED_PHOTOS_PATH.write_text(
+        json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+
+
 def clean_html_text(raw_html: str) -> str:
     if not raw_html:
         return ""
@@ -446,6 +476,12 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
             if ln.strip() and not ln.strip().startswith("#")
         }
 
+    # 글 간 사진 재사용 방지 (2026-11-27 패치): 이전 발행 글에 쓴 사진의
+    # 지각 해시를 읽어 둔다. 이 목록은 이번 수집 중 새로 받은 사진도
+    # 더해져서 같은 수집 회차 안에서도 재사용을 막는다.
+    used_photos = _load_used_photos()
+    used_phashes = [r["phash"] for r in used_photos if isinstance(r.get("phash"), int)]
+
     # 화제의 뉴스 토픽 채널에서만 가져오기 (사용자 지시 2026-11-22)
     feed_url = f"https://assets.msn.com/service/news/feed/pages/channelfeed?apikey={MSN_API_KEY}&cm=ko-kr&it=web&channelId=tp-Y_08e2dfa5-fc63-4143-a127-2c4963904232"
     all_cards = []
@@ -596,9 +632,13 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                     if ph is not None and any(_hamming(ph, prev) <= 5 for prev in seen_phashes):
                         print(f"  [중복 사진 제외] {u.split('/')[-1]} (지각 해시 거리 ≤5)")
                         continue
+                    if ph is not None and any(_hamming(ph, prev) <= 5 for prev in used_phashes):
+                        print(f"  [이전 글 사진 제외] {u.split('/')[-1]} (지각 해시 거리 ≤5)")
+                        continue
                     seen_hashes.add(h)
                     if ph is not None:
                         seen_phashes.append(ph)
+                        used_phashes.append(ph)
                     iname = f"news_{num_str}_{cid}_{len(downloaded_imgs)+1}.jpg"
                     (QUEUE_DIR / iname).write_bytes(img_bytes)
                     downloaded_imgs.append(iname)
@@ -749,31 +789,33 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
 
             def closing_question(title_text: str, body_text: str) -> str:
                 """마무리 한 줄 — 장르·주제별로 돌려 쓴다.
+                2026-11-27 패치: 되묻는 마무리('~어때?', '~어떻게 생각해?')는
+                사용자가 어색하다고 지적한 패턴이라 전부 서술형 한 줄로 교체.
                 '한 번쯤 생각해보는 건 어때?' 같은 고정 마무리는 모든 글에 쓰지 않는다."""
                 genre = detect_genre(title_text, body_text)
                 topic = extract_topic(body_text, boost_text=title_text) or extract_topic(title_text)
                 variant = int(hashlib.md5(title_text.encode()).hexdigest()[2:4], 16) % 3
                 t = f"이 {topic} 얘기, " if topic else "이 얘기, "
                 pools = {
-                    "health": ["오늘부터 한 가지라도 바꿔보는 건 어때?",
-                               f"{t}어떻게 들었어?",
-                               "너도 한 번 체크해보는 건 어때?"],
-                    "money": ["지금 가진 돈, 한 번 계산해보는 건 어때?",
-                              f"{t}어떻게 들었어?",
-                              "너는 이 계산, 어떻게 생각해?"],
-                    "ent": [f"{t}어떻게 들었어?",
-                            "너는 이 이야기 어떻게 생각해?",
-                            "이 소식, 친구한테도 해줄래?"],
-                    "accident": ["이 사건, 어떻게 흘러갈까?",
-                                 f"{t}어떻게 들었어?",
-                                 "너는 이 소식 어떻게 들었어?"],
-                    "phone": ["스마트폰, 하루만이라도 줄여보는 건 어때?",
-                              f"{t}어떻게 들었어?",
-                              "너는 하루에 폰을 얼마나 봐?"],
+                    "health": ["오늘부터 한 가지라도 바꿔보는 것도 방법이야.",
+                               "작은 습관 하나가 쌓이면 달라져.",
+                               "건강은 매일의 선택에서 갈려."],
+                    "money": ["지금 가진 돈, 한 번 정리해보는 것도 좋아.",
+                              "숫자를 알면 다음 선택이 쉬워져.",
+                              "돈 얘기는 결국 내 얘기야."],
+                    "ent": [f"{t}다음 소식도 궁금해지네.",
+                            "이 얘기, 오래 기억에 남을 것 같아.",
+                            "연예계는 늘 다음 이야기가 있어."],
+                    "accident": ["사건은 아직 끝나지 않았어.",
+                                 f"{t}다음 소식이 나오면 또 전할게.",
+                                 "이런 일은 반복되지 않길 바랄 뿐이야."],
+                    "phone": ["스마트폰, 가끔은 내려놓는 것도 좋아.",
+                              "하루 한 번쯤은 화면 밖을 보는 것도 방법이야.",
+                              "폰 없는 시간도 생각보다 괜찮아."],
                 }
-                pool = pools.get(genre, [f"{t}어떻게 들었어?",
-                                         "너는 어떻게 생각해?",
-                                         "이런 일, 주변에서도 본 적 있어?"])
+                pool = pools.get(genre, [f"{t}다음 소식도 챙겨볼게.",
+                                         "오늘 소식은 여기까지야.",
+                                         "이 얘기는 여기서 마칠게."])
                 return pool[variant]
 
             def trim_title(t: str, max_len: int = 48) -> str:
@@ -926,6 +968,23 @@ if __name__ == "__main__":
         base_dir=ms_file.parent,
     )
     print(f"SUCCESS_URL: {post_url}")
+
+    # 발행 성공한 글의 사진을 기록에 추가 (글 간 재사용 방지, 2026-11-27 패치).
+    # 실패한 글의 사진은 기록하지 않음 — 다음 글을 막지 않게.
+    try:
+        from datetime import datetime, timezone
+        _today = datetime.now(timezone.utc).date().isoformat()
+        _records = _load_used_photos()
+        for item_type, item_val in items:
+            if item_type == "image":
+                img_p = (ms_file.parent / item_val).resolve()
+                if img_p.exists():
+                    _ph = _perceptual_hash(img_p.read_bytes())
+                    if _ph is not None:
+                        _records.append({"phash": _ph, "post": ms_file.stem, "date": _today})
+        _save_used_photos(_records)
+    except Exception as e:
+        print(f"[경고] 사용 사진 기록 저장 실패: {e}")
 
     shutil.move(str(ms_file), str(PUB_DIR / ms_file.name))
     for item_type, item_val in items:
