@@ -539,10 +539,47 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
     next_num = len(list(QUEUE_DIR.glob("news_*.txt"))) + len(list(PUB_DIR.glob("news_*.txt"))) + 1
     saved = 0
 
+    # 연예 기사 비중 제한: 최근 10편 기준 최대 3편(30%)까지만 허용
+    ENT_PROVIDERS = (
+        "톱스타뉴스", "엑스포츠뉴스", "OSEN", "마이데일리", "스포츠조선",
+        "티브이데일리", "뉴스엔", "스타뉴스", "헤럴드POP", "텐아시아",
+        "MHN", "일간스포츠", "조이뉴스24", "TV리포트", "스포츠동아", "MK스포츠",
+    )
+    ENT_KEYWORDS = (
+        "배우", "가수", "아이돌", "예능", "드라마", "열애", "컴백", "데뷔",
+        "소속사", "개그맨", "개그우먼", "유튜버", "방송인", "아나운서",
+        "트로트", "걸그룹", "보이그룹", "영화", "시청률", "화보", "팬미팅",
+        "결혼", "이혼", "근황", "미모", "몸매", "임신", "출산",
+    )
+
+    def _is_ent(t_str: str, p_str: str = "") -> bool:
+        if any(ep in p_str for ep in ENT_PROVIDERS):
+            return True
+        if any(ek in t_str for ek in ENT_KEYWORDS):
+            return True
+        return False
+
+    recent_files = sorted(
+        list(PUB_DIR.glob("news_*.txt")) + list(QUEUE_DIR.glob("news_*.txt")),
+        key=lambda p: p.name,
+    )[-9:]
+    recent_ent_count = 0
+    for rf in recent_files:
+        try:
+            rf_txt = rf.read_text(encoding="utf-8", errors="ignore")
+            if _is_ent(rf_txt[:200], rf_txt[-200:]):
+                recent_ent_count += 1
+        except Exception:
+            pass
+    ent_saved = 0
+
     for score, cid, title, provider in candidates:
         if saved >= max_articles:
             break
         if score < min_score:
+            continue
+        is_ent_item = _is_ent(title, provider)
+        if is_ent_item and (recent_ent_count + ent_saved) >= 3:
             continue
         try:
             detail = http_get_json(f"https://assets.msn.com/content/view/v2/Detail/ko-kr/{cid}")
@@ -910,6 +947,8 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
 
             txt_path.write_text("\n".join(out_lines).strip() + "\n", encoding="utf-8")
             saved += 1
+            if is_ent_item:
+                ent_saved += 1
             next_num += 1
         except Exception:
             continue
