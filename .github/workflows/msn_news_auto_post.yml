@@ -1,11 +1,14 @@
-name: Today News Auto Post (Every 30m, 06:00-24:00 KST)
+name: Today News Auto Post (4x per Run, 06:00-24:00 KST)
 
 on:
   schedule:
-    # 매일 오전 6시 ~ 밤 12시(24시) KST 동안 30분마다 발행 (UTC 21~23시, 0~14시)
-    # GitHub Actions 정각(:00/:30) 피크 타임 크론 누락 방지를 위해 :07, :37분으로 분산
     - cron: '7,37 21-23,0-14 * * *'
   workflow_dispatch:
+    inputs:
+      count:
+        description: 'Number of posts to publish'
+        required: false
+        default: '4'
 
 permissions:
   contents: write
@@ -22,16 +25,13 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Pillow 설치 (중복 사진 지각 해시용)
-        run: pip install Pillow
-
       - name: MSN 고클릭 뉴스 수집·요약 및 당근 카페 발행
         env:
           DAANGN_COOKIE: ${{ secrets.DAANGN_COOKIE }}
           NEWS_CAFE_SLUG: ${{ secrets.NEWS_CAFE_SLUG }}
           NEWS_BOARD_ID: ${{ secrets.NEWS_BOARD_ID || 'free' }}
         run: |
-          python3 msn_news_runner.py --slug "${NEWS_CAFE_SLUG}" --board "${NEWS_BOARD_ID}"
+          python3 msn_news_runner.py --slug "${NEWS_CAFE_SLUG}" --board "${NEWS_BOARD_ID}" --count "${{ github.event.inputs.count || '4' }}" --delay 90
 
       - name: 발행 완료된 원고 이동 내역 커밋 및 푸시
         if: always()
