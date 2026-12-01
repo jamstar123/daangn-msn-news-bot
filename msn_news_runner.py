@@ -807,22 +807,26 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 return max(counts.items(), key=lambda kv: kv[1])[0]
 
             def pick_subheadings(title_text: str, body_text: str, sec1_text: str = "", sec2_text: str = "") -> tuple[str, str]:
-                """소제목 2개 — 한 단어. 각 섹션 본문의 주제어 그 자체.
-                2026-11-25 사용자 지시: '…에 대해 더 알아보면' 같은 긴 문구는
-                어색해서 한 단어로 바꿈. 주제어가 없으면 '핵심'으로 폴백."""
-                topic = (extract_topic(sec1_text, boost_text=title_text)
-                         or extract_topic(body_text, boost_text=title_text)
-                         or extract_topic(title_text)) if sec1_text else (
-                         extract_topic(body_text, boost_text=title_text)
-                         or extract_topic(title_text))
-                topic2 = extract_topic(sec2_text, exclude={topic} if topic else None) if sec2_text else None
-                if not topic2:
-                    topic2 = extract_topic(body_text, exclude={topic} if topic else None)
-                sub1 = topic or "핵심"
-                sub2 = topic2 or "핵심"
-                if sub1 == sub2:
-                    sub2 = "더보기"
-                return sub1, sub2
+                """ga-jeon.kr 스타일의 자연스러운 명사구 소제목 2개 생성 (어색한 한 단어 소제목 금지)."""
+                genre = detect_genre(title_text, body_text)
+                topic = (
+                    extract_topic(title_text)
+                    or extract_topic(sec1_text, boost_text=title_text)
+                    or extract_topic(body_text)
+                    or ""
+                )
+                prefix = f"{topic} " if (topic and len(topic) >= 2) else ""
+                if genre == "health":
+                    return (f"{prefix}핵심 원리와 건강 영향", "일상에서 챙겨둘 관리 포인트")
+                if genre == "money":
+                    return (f"{prefix}현황과 핵심 배경", "앞으로 주목할 변화와 기준")
+                if genre == "ent":
+                    return (f"{prefix}화제가 된 배경", "사람들 반응과 뒷이야기")
+                if genre == "accident":
+                    return (f"{prefix}사건 경위와 현장 상황", "핵심 쟁점과 향후 전망")
+                if genre == "phone":
+                    return (f"{prefix}핵심 변화와 특징", "실생활에서 체감될 포인트")
+                return (f"{prefix}핵심 배경과 상황 정리", "앞으로 주목할 핵심 포인트")
 
             def closing_question(title_text: str, body_text: str) -> str:
                 """마무리 한 줄 — 장르·주제별로 돌려 쓴다.
@@ -960,75 +964,75 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--slug", default=os.environ.get("NEWS_CAFE_SLUG", ""))
     parser.add_argument("--board", default=os.environ.get("NEWS_BOARD_ID", "free"))
+    parser.add_argument("--count", type=int, default=4)
+    parser.add_argument("--delay", type=int, default=90)
     parser.add_argument("--fetch-only", action="store_true")
     args = parser.parse_args()
 
     from datetime import datetime, timezone, timedelta
+    import time
 
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     PUB_DIR.mkdir(parents=True, exist_ok=True)
 
-    kst_now = datetime.now(timezone(timedelta(hours=9)))
-    # 2026-11-22 사용자 지시: 한 시간마다 계속 발행 (정기 10회 제한 폐기)
-    is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    is_regular_slot = True  # 매 정시마다 발행
-
     queued = sorted(QUEUE_DIR.glob("news_*.txt"))
-    if is_regular_slot:
-        if len(queued) < 3:
-            fetch_msn_articles(max_articles=5, min_score=0)
-            queued = sorted(QUEUE_DIR.glob("news_*.txt"))
-        if args.fetch_only:
-            print(f"총 {len(queued)}건 대기 중")
-            sys.exit(0)
-        if not queued:
-            print("발행할 원고가 없습니다.")
-            sys.exit(0)
-        ms_file = queued[0]
-    else:
-        # 비정기 시간대: 초고관심 화제 기사(점수 50+) 감지 시 하루 10개 제한과 무관하게 즉시 추가 발행
-        added = fetch_msn_articles(max_articles=1, min_score=50)
-        if added <= 0:
-            print(f"[KST {kst_now.strftime('%H:%M')}] 비정기 시간대 - 초고관심(50점+) 신규 화제 기사 없음 -> 대기")
-            sys.exit(0)
+    if len(queued) < args.count:
+        fetch_msn_articles(max_articles=max(6, args.count + 2), min_score=0)
         queued = sorted(QUEUE_DIR.glob("news_*.txt"))
-        ms_file = queued[-1]
-        print(f"[KST {kst_now.strftime('%H:%M')}] 초고관심 화제 기사 감지! 즉시 추가 발행: {ms_file.name}")
+
+    if args.fetch_only:
+        print(f"총 {len(queued)}건 대기 중")
+        sys.exit(0)
+
+    if not queued:
+        print("발행할 원고가 없습니다.")
+        sys.exit(0)
 
     from daangn_cafe import DaangnCafeClient, parse_manuscript_items
 
-    title, items, board_override = parse_manuscript_items(ms_file)
-    target_board = board_override if (board_override and board_override != "free") else args.board
     client = DaangnCafeClient(slug=args.slug)
-    post_url = client.create_post_from_items(
-        board=target_board,
-        title=title,
-        body_items=items,
-        base_dir=ms_file.parent,
-    )
-    print(f"SUCCESS_URL: {post_url}")
+    to_publish = queued[:args.count]
+    published_cnt = 0
 
-    # 발행 성공한 글의 사진을 기록에 추가 (글 간 재사용 방지, 2026-11-27 패치).
-    # 실패한 글의 사진은 기록하지 않음 — 다음 글을 막지 않게.
-    try:
-        from datetime import datetime, timezone
-        _today = datetime.now(timezone.utc).date().isoformat()
-        _records = _load_used_photos()
-        for item_type, item_val in items:
-            if item_type == "image":
-                img_p = (ms_file.parent / item_val).resolve()
-                if img_p.exists():
-                    _ph = _perceptual_hash(img_p.read_bytes())
-                    if _ph is not None:
-                        _records.append({"phash": _ph, "post": ms_file.stem, "date": _today})
-        _save_used_photos(_records)
-    except Exception as e:
-        print(f"[경고] 사용 사진 기록 저장 실패: {e}")
+    for idx_pub, ms_file in enumerate(to_publish):
+        try:
+            title, items, board_override = parse_manuscript_items(ms_file)
+            target_board = board_override if (board_override and board_override != "free") else args.board
+            post_url = client.create_post_from_items(
+                board=target_board,
+                title=title,
+                body_items=items,
+                base_dir=ms_file.parent,
+            )
+            print(f"[{idx_pub+1}/{len(to_publish)}] SUCCESS_URL: {post_url}")
+            published_cnt += 1
 
-    shutil.move(str(ms_file), str(PUB_DIR / ms_file.name))
-    for item_type, item_val in items:
-        if item_type == "image":
-            img_p = (ms_file.parent / item_val).resolve()
-            if img_p.exists():
-                shutil.move(str(img_p), str(PUB_DIR / img_p.name))
+            try:
+                _today = datetime.now(timezone.utc).date().isoformat()
+                _records = _load_used_photos()
+                for item_type, item_val in items:
+                    if item_type == "image":
+                        img_p = (ms_file.parent / item_val).resolve()
+                        if img_p.exists():
+                            _ph = _perceptual_hash(img_p.read_bytes())
+                            if _ph is not None:
+                                _records.append({"phash": _ph, "post": ms_file.stem, "date": _today})
+                _save_used_photos(_records)
+            except Exception as e:
+                print(f"[경고] 사용 사진 기록 저장 실패: {e}")
+
+            shutil.move(str(ms_file), str(PUB_DIR / ms_file.name))
+            for item_type, item_val in items:
+                if item_type == "image":
+                    img_p = (ms_file.parent / item_val).resolve()
+                    if img_p.exists():
+                        shutil.move(str(img_p), str(PUB_DIR / img_p.name))
+
+            if idx_pub < len(to_publish) - 1 and args.delay > 0:
+                time.sleep(args.delay)
+        except Exception as e:
+            print(f"[{idx_pub+1}/{len(to_publish)}] 발행 실패 ({ms_file.name}): {e}")
+            continue
+
+    print(f"이번 실행 총 {published_cnt}건 발행 완료")
 
