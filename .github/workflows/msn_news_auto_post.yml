@@ -9,6 +9,10 @@ on:
         description: 'Number of posts to publish'
         required: false
         default: '4'
+      fetch_only:
+        description: 'Dry-run fetch & verify only (true/false)'
+        required: false
+        default: 'false'
 
 permissions:
   contents: write
@@ -20,18 +24,24 @@ jobs:
       - name: 저장소 체크아웃
         uses: actions/checkout@v4
 
-      - name: Python 3.10 설정
+      - name: Python 3.10 및 Pillow 설정
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
-      - name: MSN 고클릭 뉴스 수집·요약 및 당근 카페 발행
+      - name: Pillow 설치 (지각 해시 사진 중복 차단용)
+        run: pip install -q Pillow
+
+      - name: MSN 고클릭 뉴스 수집·검증·발행
         env:
           DAANGN_COOKIE: ${{ secrets.DAANGN_COOKIE }}
           NEWS_CAFE_SLUG: ${{ secrets.NEWS_CAFE_SLUG }}
           NEWS_BOARD_ID: ${{ secrets.NEWS_BOARD_ID || 'free' }}
+          FETCH_ONLY: ${{ github.event.inputs.fetch_only || 'false' }}
         run: |
-          python3 msn_news_runner.py --slug "${NEWS_CAFE_SLUG}" --board "${NEWS_BOARD_ID}" --count "${{ github.event.inputs.count || '4' }}" --delay 90
+          EXTRA_FLAG=""
+          if [ "$FETCH_ONLY" = "true" ]; then EXTRA_FLAG="--fetch-only"; fi
+          python3 msn_news_runner.py --slug "${NEWS_CAFE_SLUG}" --board "${NEWS_BOARD_ID}" --count "${{ github.event.inputs.count || '4' }}" --delay 90 $EXTRA_FLAG
 
       - name: 발행 완료된 원고 이동 내역 커밋 및 푸시
         if: always()
