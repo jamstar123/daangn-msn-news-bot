@@ -278,10 +278,66 @@ def pick_best_viral_title(candidates: list[dict], msn_title: str, body_text: str
     return best
 
 
+def fetch_naver_related_articles(query: str, title_tokens: list[str], max_articles: int = 5):
+    """
+    네이버 뉴스에서 동일 주제를 다룬 주요 언론사 기사들을 직접 열어
+    1) 각 언론사 제목, 2) 본문 추가 팩트 문장, 3) 기사 고유 번호(aid)와 일치하는 본문 내 실제 보도사진만 정밀 추출한다.
+    (사이드바 무관 기사 썸네일 혼입 100% 차단!)
+    """
+    titles = []
+    paras = []
+    imgs = []
+    if not query:
+        return titles, paras, imgs
+    s_url = "https://search.naver.com/search.naver?where=news&query=" + urllib.parse.quote(query)
+    try:
+        req = urllib.request.Request(s_url, headers=UA_HEADERS)
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            s_html = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return titles, paras, imgs
+
+    links = []
+    for m in re.finditer(r"https://n\.news\.naver\.com/mnews/article/(\d+)/(\d+)", s_html):
+        full_u, oid, aid = m.group(0), m.group(1), m.group(2)
+        if (full_u, oid, aid) not in links:
+            links.append((full_u, oid, aid))
+        if len(links) >= max_articles:
+            break
+
+    for full_u, oid, aid in links:
+        try:
+            areq = urllib.request.Request(full_u, headers=UA_HEADERS)
+            with urllib.request.urlopen(areq, timeout=12) as aresp:
+                a_html = aresp.read().decode("utf-8", errors="ignore")
+            tm = re.search(r'<meta property="og:title"\s+content="([^"]+)"', a_html)
+            art_title = html.unescape(tm.group(1)).strip() if tm else ""
+            if art_title:
+                if title_tokens and sum(1 for tk in title_tokens if tk in art_title) < 1:
+                    continue
+                titles.append({"title": strip_press_tags(art_title), "link": full_u, "source": ""})
+
+            # 해당 기사 고유 ID(aid)가 파일명에 포함된 본문 실사 보도사진만 추출 (무관 사진 원천 배제!)
+            pat_img = rf"https://imgnews\.pstatic\.net/image/{oid}/\d{{4}}/\d{{2}}/\d{{2}}/[^\"'<>]*{aid}[^\"'<>]*\.(?:jpg|jpeg|png)"
+            for im_m in re.finditer(pat_img, a_html, flags=re.IGNORECASE):
+                clean_iu = html.unescape(im_m.group(0)).split("?")[0]
+                if clean_iu not in imgs:
+                    imgs.append(clean_iu + "?type=w800")
+
+            # 본문(<article id="dic_area">) 추출
+            bm = re.search(r'<article[^>]*id="dic_area"[^>]*>(.*?)</article>', a_html, flags=re.DOTALL | re.IGNORECASE)
+            if bm:
+                paras.extend(clean_html_paragraphs(bm.group(1))[:4])
+        except Exception:
+            continue
+
+    return titles, paras, imgs
+
+
 def enrich_topic_and_facts(msn_title: str, msn_provider: str, all_cards: list[dict], cid: str, body_paras: list[str]):
     """
-    1) 같은 주제를 다룬 MSN 내 타 언론사 기사를 찾아 본문 팩트 문장과 사진을 크로스 보강
-    2) Google News RSS로 최대 10개 언론사 제목을 비교해 최고 클릭률 제목 선정
+    1) MSN 내부 관련 기사 + 네이버 뉴스 주요 언론사 본문/보도사진 직접 크로스 수집
+    2) Google News RSS + 네이버 뉴스 + MSN 모든 매체 제목 중 최고 클릭률 제목 선정
     """
     extra_paras = []
     extra_imgs = []
@@ -315,14 +371,19 @@ def enrich_topic_and_facts(msn_title: str, msn_provider: str, all_cards: list[di
                 except Exception:
                     continue
 
-    merged_body_text = " ".join(body_paras + extra_paras)
     query = extract_search_query(msn_title)
+    naver_titles, naver_paras, naver_imgs = fetch_naver_related_articles(query, title_tokens, max_articles=5)
+    extra_paras.extend(naver_paras)
+    extra_imgs.extend(naver_imgs)
+
+    merged_body_text = " ".join(body_paras + extra_paras)
     rss_items = search_google_news_rss(query, max_results=10)
     for r in rss_items:
         if r["source"] and r["source"] not in related_providers and len(related_providers) < 5:
             related_providers.append(r["source"])
 
-    best_title = pick_best_viral_title([{"title": msn_title}] + rss_items, msn_title, merged_body_text)
+    all_title_cands = [{"title": msn_title}] + naver_titles + rss_items
+    best_title = pick_best_viral_title(all_title_cands, msn_title, merged_body_text)
     sources_line = "출처: " + "·".join(related_providers[:4])
     return best_title, sources_line, extra_paras, extra_imgs
 
@@ -375,9 +436,17 @@ def convert_sentence_to_banmal(raw_sent: str, idx: int = 0) -> str:
 
     s = re.sub(r"“[^”]*”|\"[^\"]*\"", _mask_quote, s)
 
-    # 1) 인용·전달 서술어 (김장훈 예시 리듬: ~밝혔어 / ~돌아왔대 / ~하더라)
+    # 1) 인용·전달 서술어 및 방송 예고 현재형 어미 보정
     report_variants = ["밝혔대.", "밝혔어.", "전했대."]
     s = re.sub(r"밝혔다\.", report_variants[idx % len(report_variants)], s)
+    s = re.sub(r"밝힌다\.", "밝혔대.", s)
+    s = re.sub(r"전한다\.", "전했어.", s)
+    s = re.sub(r"고백한다\.", "고백했대.", s)
+    s = re.sub(r"공개한다\.", "공개했어.", s)
+    s = re.sub(r"그려진다\.", "그려졌어.", s)
+    s = re.sub(r"알려진다\.", "알려졌어.", s)
+    s = re.sub(r"([가-힣])다고\.$", r"\1대.", s)
+    s = re.sub(r"([가-힣])라고\.$", r"\1래.", s)
     s = re.sub(r"말했다\.", "말했대." if idx % 2 == 0 else "하더라.", s)
     s = re.sub(r"전했다\.", "전했대.", s)
     s = re.sub(r"설명했다\.", "설명했대.", s)
@@ -486,51 +555,75 @@ def detect_story_category(title: str, body: str) -> str:
 
 def build_kim_janghoon_headings(cat: str, title: str, sec1_sents: list[str], sec2_sents: list[str]) -> tuple[str, str, str]:
     """
-    김장훈 예시 완벽 재현:
+    김장훈 예시 완벽 재현 + 매 글마다 문맥 맞춤형 비반복 소제목 생성:
     - bridge: 궁금증 유발 질문형 대소제목 ｢...｣
-    - sub1, sub2: 절대 한 단어가 아닌, 문단 내용에 딱 맞는 완결형 '○ 소제목' 구절!
+    - sub1, sub2: 문단 내용에 정확히 맞는 완결형 '○ 소제목' 구절!
     """
     sec1_txt = " ".join(sec1_sents)
     sec2_txt = " ".join(sec2_sents)
+    all_txt = title + " " + sec1_txt + " " + sec2_txt
+    h = int(hashlib.md5(title.encode("utf-8")).hexdigest()[:4], 16)
 
     if cat == "shock_incident":
-        bridge = "도대체 현장에서 무슨 일이 있었던 걸까?"
-        sub1 = "경찰 조사로 드러난 당시 상황" if "경찰" in sec1_txt else "순식간에 벌어진 사건의 전말"
-        sub2 = "주변이 더 충격에 빠진 결정적 이유" if sec2_sents else ""
-        if "해킹" in (title + sec1_txt) or "북한" in (title + sec1_txt):
-            bridge = "도대체 어떤 수법으로 털린 걸까?"
+        bridges = [
+            "도대체 왜 이런 일이 벌어진 걸까?",
+            "현장에서는 무슨 일이 있었던 걸까?",
+            "경찰 조사에서 드러난 내막은 뭘까?",
+        ]
+        bridge = bridges[h % len(bridges)]
+        if "고발" in all_txt or "감독" in all_txt or "갑질" in all_txt:
+            bridge = "도대체 어떤 일이 있었길래 고발까지 됐을까?"
+            sub1 = "논란이 불거진 핵심 이유와 지시 정황"
+            sub2 = "잇따른 내부 폭로와 당국의 조사 착수"
+        elif "해킹" in all_txt or "북한" in all_txt or "바이낸스" in all_txt:
+            bridge = "어떻게 감쪽같이 털리게 된 걸까?"
             sub1 = "치밀하게 노린 해킹 경로와 피해 규모"
             sub2 = "추가 피해를 막기 위해 확인된 정황"
-        elif "고속도로" in (title + sec1_txt) or "운전" in (title + sec1_txt):
+        elif "고속도로" in all_txt or "운전" in all_txt:
             bridge = "어떻게 이런 아찔한 주행이 벌어졌을까?"
             sub1 = "도로 위에서 포착된 위험천만한 순간"
             sub2 = "현행법상 처벌 수위와 전문가 경고"
+        elif "흉기" in all_txt or "피습" in all_txt:
+            bridge = "대낮에 어쩌다 이런 참변이 일어났을까?"
+            sub1 = "순식간에 벌어진 피습 당시 상황"
+            sub2 = "병원 이송 후 이어진 수사와 주변 반응"
+        else:
+            sub1 = "경찰 조사로 드러난 당시 충격 진술" if "진술" in sec1_txt else "목격담과 조사로 밝혀진 당시 상황"
+            sub2 = "안전장치 부재와 수만 명이 겪은 여파" if "스크린도어" in sec2_txt else "추가 수사로 밝혀질 핵심 쟁점"
     elif cat == "health":
-        bridge = "도대체 어떤 원리가 숨어 있었던 걸까?"
-        if re.search(r"감량|뺀|다이어트|단식", title + sec1_txt):
-            bridge = "어떻게 무리 없이 살을 빼고 수치까지 잡았을까?"
+        if re.search(r"감량|뺀|다이어트|단식|폭식", all_txt):
+            bridge = "어떻게 살을 빼고 건강 수치까지 잡았을까?"
             sub1 = "체지방과 혈당을 동시에 낮춘 핵심 습관"
             sub2 = "꾸준히 실천했을 때 몸에 나타나는 변화"
         else:
-            sub1 = "무심코 넘겼던 식습관의 반전 원리"
+            bridge = "몸에 좋을 줄 알았는데 왜 반전 결과가 나왔을까?"
+            sub1 = "무심코 넘겼던 식습관의 숨은 원리"
             sub2 = "혈당과 혈관을 지키는 실전 관리법"
     elif cat == "money":
-        bridge = "갑자기 왜 이렇게 크게 출렁인 걸까?"
-        if "과태료" in (title + sec1_txt) or "버려" in (title + sec1_txt):
+        if "과태료" in all_txt or "버려" in all_txt:
             bridge = "모르면 돈 날리는 기준, 어떻게 구분할까?"
             sub1 = "의외로 많은 사람들이 헷갈리는 배출 기준"
             sub2 = "과태료 피하려면 꼭 기억할 핵심 수칙"
         else:
-            sub1 = "시장이 순식간에 흔들린 결정적 배경"
-            sub2 = "앞으로 내 지갑에 미칠 영향과 체크 포인트"
+            bridges = ["갑자기 왜 이렇게 크게 출렁인 걸까?", "도대체 무엇이 시장을 흔들어 놓았을까?"]
+            bridge = bridges[h % len(bridges)]
+            sub1 = "가격이 순식간에 흔들린 결정적 배경"
+            sub2 = "앞으로의 금리·시장 전망과 체크 포인트"
     elif cat == "ent":
-        bridge = "갑자기 왜 이렇게 큰 화제가 된 걸까?"
-        sub1 = "직접 털어놓은 솔직한 속내와 근황"
-        sub2 = "공개 직후 쏟아진 사람들의 반응"
+        bridges = ["그동안 왜 모습을 보이지 않았던 걸까?", "갑자기 왜 이렇게 큰 화제가 된 걸까?"]
+        bridge = bridges[h % len(bridges)]
+        sub1 = "직접 털어놓은 공백기와 솔직한 속내"
+        sub2 = "다시 마음을 다잡게 된 결정적 계기"
     else:
-        bridge = "조금 더 자세히 들여다보면 어떤 사연일까?"
-        sub1 = "이번 일이 불거지게 된 구체적 배경"
-        sub2 = "사람들 사이에서 의견이 갈리는 핵심 쟁점"
+        if "수능" in all_txt or "시험지" in all_txt:
+            bridge = "핵심 단서인 시험지는 왜 사라진 걸까?"
+            sub1 = "폐기된 시험지와 압수수색으로 확보한 증거"
+            sub2 = "휴대전화 포렌식으로 향하는 향후 수사"
+        else:
+            bridges = ["조금 더 자세히 들여다보면 어떤 내막일까?", "왜 이 소식에 사람들 시선이 쏠렸을까?"]
+            bridge = bridges[h % len(bridges)]
+            sub1 = "이번 일이 불거지게 된 구체적 배경"
+            sub2 = "앞으로 눈여겨봐야 할 핵심 포인트"
 
     return bridge, sub1, sub2
 
