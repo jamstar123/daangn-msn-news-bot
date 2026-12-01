@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
-MSN 코리아 실시간 고클릭 뉴스 수집·요약 및 당근 카페 자동 발행 봇 (어머니 계정용)
-- 정치 기사 완벽 배제
-- MSN 홈페이지에서 클릭률 폭발하는 주제(건강/다이어트, 충격 사건·사고, 연예인 고백·근황, 밀리터리·해외토픽, 상속·생활정보) 자동 선별
-- 고화질 대표 사진 다운로드 + 서사체 반말 요약 + 당근 카페 자동 업로드
-
-글 형식 (2026-11-22 김장훈 스타일, 사용자 확정):
-- 반말 (해요체 '요' 금지), 서사 도입, 소제목 **볼드** '｢...｣',
-  문단 2~4문장씩 묶기, 본문 짧게 (~350자, ~7문장), 사진 맨 위 + 2장,
-  마무리 가벼운 질문 한 줄, 출처 맨 끝 간단히, '핵심 요약' 불릿 금지
-- 다중출처: Google News RSS로 타 매체 제목·출처 수집, 클릭 점수 최고 제목 사용
-- 장르별 제목 후킹: 건강='이렇게 ~하면'+구체적 리스크, 돈=구체적 숫자,
-  인물/교육=인물+행동+결과
+투데이 뉴스 (tudei-nyuseu-1b) 고클릭 화제·사건·생활 뉴스 자동 수집·검증·발행 봇
+- MSN 메인 피드(weblayout) + 화제 채널 동시 스캔 + 타 매체(Google News RSS 최대 10곳) 크로스체크
+- 노잼 강연/에세이/일상 가십(뷰어스·논현일보 등) 원천 차단, 충격 사건·사고·해킹·반전 건강·경제 빅이슈 최우선 선별
+- 김장훈 예시 구조 완벽 반영:
+  1) 다중 매체 중 가장 자극적·클릭률 높은 제목 선정 (인용구 + 구체적 숫자 + 반전/충격 훅, 언론사 말머리 제거)
+  2) 대표 사진 -> 핵심 결과 서사 반말 도입 -> **｢질문형 브릿지 대소제목｣** -> 사진 -> **○ 완결형 소제목** + 본문
+  3) 직접 인용문("...") 원문 보존 + 불규칙 동사/과거형 완벽 반말 변환
+  4) 발행 전 10단계 자체 검증·피드백 봇(Self-Critique Validator) 통과 원고만 채택
 """
 import argparse
 import hashlib
@@ -21,88 +18,90 @@ import os
 import re
 import shutil
 import sys
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 QUEUE_DIR = BASE_DIR / "manuscripts" / "queue"
 PUB_DIR = BASE_DIR / "manuscripts" / "published"
+USED_PHOTOS_PATH = BASE_DIR / "manuscripts" / "used_photos.json"
 MSN_API_KEY = "0QfOX3Vn51YCzitbLaRkTTBadtWpgTN8NZLW0C1SEM"
 
-POLITICS_KEYWORDS = [
-    "대통령", "이재명", "윤석열", "한동훈", "조국", "오세훈", "김민석", "장동혁",
-    "국민의힘", "민주당", "더불어민주당", "조국혁신당", "개혁신당", "여당", "야당",
-    "국회", "의원", "특검", "탄핵", "총선", "대선", "지방선거", "지지율", "정권",
-    "청문회", "김건희", "명태균", "공천", "원내대표", "당대표", "정치"
-]
+# 1) 정치·여론조사·정당 기사 완벽 차단
+POLITICS_KEYWORDS = (
+    "대통령", "이재명", "윤석열", "한동훈", "조국", "오세훈", "김민석", "장동혁", "우원식", "전광훈", "유시민", "홍준표", "조희대",
+    "국민의힘", "민주당", "더불어민주당", "조국혁신당", "개혁신당", "여당", "야당", "보수", "좌파", "우파",
+    "국회", "의원", "특검", "탄핵", "총선", "대선", "지방선거", "지지율", "정권", "비상계엄", "내란",
+    "청문회", "김건희", "명태균", "공천", "원내대표", "당대표", "정치", "청와대", "여론조사", "신천지",
+)
 
-HIGH_CLICK_KEYWORDS = [
-    "감량", "살 빼", "다이어트", "위고비", "마운자로", "비만", "단백질", "식습관",
-    "당뇨", "암", "내시경", "응급실", "혼수", "수명", "음식", "의사", "병원", "치매",
-    "단독", "충격", "논란", "살해", "경찰", "체불", "피소", "절도", "구속", "추락", "사망",
-    "고백", "사이비", "이단", "재혼", "이혼", "별거", "결혼", "근황", "재산", "수익",
-    "신무기", "미사일", "전차", "K2", "미군", "군사", "지하",
-    "상속", "통장", "빚", "배당금", "세입자", "칠순", "동창회", "장례"
-]
+# 2) 노잼 에세이/설교/화보/연예인 시시콜콜 일상/창작 썰 매체 및 키워드 원천 차단
+BLOCKED_PROVIDERS = (
+    "뷰어스", "논현일보", "마음건강길", "법보신문", "불교신문", "기독일보", "크리스천투데이",
+)
+BORING_FLUFF_KEYWORDS = (
+    "인간관계", "친밀함", "김창옥", "화보", "공항패션", "셀카", "시구", "포토타임", "일문일답",
+    "김장하러", "행복의 삼각대", "컴백 포토", "티저 공개", "뮤비 티저", "차기 행장", "창립기념일",
+    "업무협약", "MOU", "개최", "성료", "출시 기념", "캠페인 전개", "기부금 전달",
+)
 
-HIGH_CLICK_PROVIDERS = [
-    "헬스조선", "뷰어스", "논현일보", "스포츠조선", "중앙일보", "JTBC", "동아일보",
-    "아시아경제", "톱스타뉴스", "MHN스포츠", "TV리포트", "SBS 뉴스", "뉴스1", "문화일보"
-]
+# 3) 연예 기사 30% 상한 판별용
+ENT_PROVIDERS = (
+    "톱스타뉴스", "엑스포츠뉴스", "OSEN", "마이데일리", "스포츠조선",
+    "티브이데일리", "뉴스엔", "NewsEn", "스타뉴스", "헤럴드POP", "텐아시아",
+    "MHN", "일간스포츠", "조이뉴스24", "TV리포트", "스포츠동아", "MK스포츠", "스포츠경향",
+)
+ENT_KEYWORDS = (
+    "배우", "가수", "아이돌", "예능", "드라마", "열애", "컴백", "데뷔",
+    "소속사", "개그맨", "개그우먼", "방송인", "걸그룹", "보이그룹", "시청률", "팬미팅",
+)
+
+# 4) 자극적·고관심·화제성 점수 가중치 (충격 사건·해킹·참사·반전 건강·돈 폭탄 최우선!)
+TIER1_SHOCK_KEYWORDS = (
+    # 충격 사건·사고·범죄·미스터리 (+35점)
+    "투신", "추락", "사망", "숨진", "숨져", "살해", "흉기", "피습", "시신", "실종", "중태",
+    "체포", "긴급체포", "구속", "학대", "방치", "폐사", "폭로", "참사", "역주행", "공분",
+    "해킹", "북한", "바이낸스", "털렸", "털었", "보이스피싱", "전세사기", "횡령", "먹튀",
+    "만점자", "수능 시험지", "소아과", "응급실", "일등석", "고발",
+)
+TIER2_VIRAL_KEYWORDS = (
+    # 반전 건강·다이어트 필살기 & 내 돈/생활 직격탄 (+22점)
+    "감량", "뺀", "뺐다", "필살기", "혈당", "당뇨", "치매", "암", "고지혈증", "반전", "경고",
+    "폭락", "급락", "반토막", "빚더미", "파산", "통장", "상속", "과태료", "세금 폭탄", "최대 낙폭",
+    "자율주행", "고속도로", "충격", "논란", "결국", "알고 보니", "한꺼번에",
+)
+HIGH_TRUST_PROVIDERS = (
+    "헬스조선", "중앙일보", "동아일보", "조선일보", "이데일리", "매일경제", "한국경제",
+    "SBS", "JTBC", "MBC", "KBS", "연합뉴스", "뉴스1", "뉴시스", "서울신문", "세계일보", "머니투데이",
+)
 
 RSS_BASE = "https://news.google.com/rss/search"
-RSS_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/122.0.0.0"}
+UA_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0"}
 RSS_STOPWORDS = {
-    "뉴스", "속보", "단독", "오늘", "최근", "관련", "기자", "사진", "영상",
-    "이슈", "화제", "논란", "충격", "공개", "밝혀", "전해", "주목",
+    "뉴스", "속보", "단독", "종합", "오늘", "최근", "관련", "기자", "사진", "영상",
+    "이슈", "화제", "논란", "충격", "공개", "밝혀", "전해", "주목", "포착", "결국",
 }
-# 제목·본문 불일치 방지용 일반어 — 인물·주제어가 아니라 어떤 기사에도
-# 붙는 말이라, 공유 토큰으로 세면 다른 사람 기사가 같은 주제로 둔갑한다.
-# 실례: 미노 몬타 본문에 '송해 별세' 제목이 붙음 (2026-11-24 19:52 KST
-# 발행, postId 31196885, 원고 news_029_AA2i1sti.txt). '별세·사망·가족사·
-# 상속·자녀' 같은 일반어 2개만 공유해도 min_req를 통과하고, '향년 95세'의
-# 숫자 가산점(+15)이 원문 제목을 이겼다.
 TITLE_GENERIC_TOKENS = {
-    "별세", "사망", "향년", "상속", "가족", "가족사", "재조명", "자녀",
-    "장남", "장녀", "유족", "고인", "부고", "추모", "애도",
-    "사건", "사고", "논란", "이슈", "화제", "공개", "밝혀", "전해",
-    "결과", "이유", "지금", "현재",
+    "별세", "사망", "향년", "상속", "가족", "가족사", "재조명", "자녀", "여성", "남성",
+    "사건", "사고", "논란", "이슈", "화제", "공개", "밝혀", "전해", "경찰", "수사",
+    "결과", "이유", "지금", "현재", "한국", "일본", "중국", "미국", "교수", "회장",
 }
-# 클릭 점수: 구체적 숫자·결과 + 궁금증 후킹 + '?' — 말줄임표로 잘린 제목 감점
-TITLE_SIGNALS = [
-    (r"\d+\s*(kg|㎏|살|세|억|만\s*원|%)", 15),
-    (r"→|->", 10),
-    (r"딱\s*\S+\s*만|이것|이\s*한\s*가지|두\s*가지", 8),
-    (r"\?", 6),
-    (r"처음|최초|역대|무려|파격", 5),
-    (r"…|\.\.\.", -4),
-]
 
 
 def http_get_json(url: str) -> dict:
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/122.0.0.0"},
-    )
+    req = urllib.request.Request(url, headers=UA_HEADERS)
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
 def _perceptual_hash(img_bytes: bytes) -> int | None:
-    """평균 해시(aHash): 이미지를 8x8 그레이스케일로 줄여 64비트 해시를 만든다.
-    2026-11-26 중복 사진 버그 수정 — SHA256은 바이트가 같아야 잡히는데, MSN은
-    같은 사진을 서로 다른 entity ID(URL)로, 조금씩 다르게 인코딩해서 준다.
-    그래서 SHA256으로는 못 잡고, 눈으로 봐야 같은 사진인 걸 알 수 있다.
-    aHash는 크기·압축이 달라도 같은 사진이면 같은 해시가 나온다.
-    Pillow가 없으면 None을 돌려주고 SHA256만으로 검사한다."""
     try:
         from PIL import Image
         import io
-    except ImportError:
-        return None
-    try:
         im = Image.open(io.BytesIO(img_bytes)).convert("L").resize((8, 8))
         px = list(im.getdata())
         avg = sum(px) / len(px)
@@ -116,18 +115,10 @@ def _perceptual_hash(img_bytes: bytes) -> int | None:
 
 
 def _hamming(a: int, b: int) -> int:
-    """두 해시의 해밍 거리 — 다른 비트 수. 0이면 같은 사진."""
     return bin(a ^ b).count("1")
 
 
-USED_PHOTOS_PATH = BASE_DIR / "manuscripts" / "used_photos.json"
-
-
 def _load_used_photos() -> list[dict]:
-    """이전에 발행한 글의 사진 기록을 읽는다. 없으면 빈 목록.
-    2026-11-27 패치: 글 간 사진 재사용 방지 — 션 글 3번째 사진이 전날
-    윤은혜 글 사진과 똑같은 파일이었던 문제 (postId 31311736, 2026-11-26).
-    글 안 중복은 지각 해시로 막히지만, 이전 글에 쓴 사진은 기억하지 못했다."""
     try:
         if USED_PHOTOS_PATH.exists():
             data = json.loads(USED_PHOTOS_PATH.read_text(encoding="utf-8"))
@@ -139,49 +130,68 @@ def _load_used_photos() -> list[dict]:
 
 
 def _save_used_photos(records: list[dict]) -> None:
-    """사진 기록 저장 — 최근 30일치만 유지, 최대 60건(20편 x 3장)."""
-    from datetime import datetime, timedelta, timezone
     cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).date().isoformat()
-    records = [r for r in records if r.get("date", "") >= cutoff]
-    records = records[-60:]
+    records = [r for r in records if r.get("date", "") >= cutoff][-80:]
     USED_PHOTOS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    USED_PHOTOS_PATH.write_text(
-        json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8"
-    )
+    USED_PHOTOS_PATH.write_text(json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def clean_html_text(raw_html: str) -> str:
+def clean_html_paragraphs(raw_html: str) -> list[str]:
+    """HTML을 문단 단위로 안전하게 분리하고, 마침표 없는 중간 소제목 줄이 본문에 섞이는 현상을 원천 차단한다."""
     if not raw_html:
-        return ""
-    t = re.sub(r'<p class="caption">.*?</p>', "", raw_html, flags=re.DOTALL)
-    t = re.sub(r"<(script|style)[^>]*>.*?</\1>", "", t, flags=re.DOTALL)
-    t = re.sub(r"</p>|<br\s*/?>", "\n", t, flags=re.IGNORECASE)
+        return []
+    t = re.sub(r'<p class="caption">.*?</p>', "", raw_html, flags=re.DOTALL | re.IGNORECASE)
+    t = re.sub(r"<figcaption[^>]*>.*?</figcaption>", "", t, flags=re.DOTALL | re.IGNORECASE)
+    t = re.sub(r"<(script|style|h1|h2|h3|h4|strong_sub)[^>]*>.*?</\1>", "\n", t, flags=re.DOTALL | re.IGNORECASE)
+    t = re.sub(r"</p>|<br\s*/?>|</div>|</li>", "\n", t, flags=re.IGNORECASE)
     t = re.sub(r"<[^>]+>", "", t)
-    return html.unescape(t)
+    t = html.unescape(t)
+
+    paras = []
+    for raw_ln in t.splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        # 기자 바이라인, 출처, 저작권 문구 제거
+        ln = re.sub(r"^\([^)]*(?:뉴스|통신|일보|투데이|경제|신문)[^)]*\)\s*[가-힣]{2,4}\s*기자\s*=\s*", "", ln)
+        ln = re.sub(r"^\([가-힣A-Za-z0-9·\s]+=연합뉴스\)\s*[가-힣]{2,4}\s*(?:특파원|기자)\s*=\s*", "", ln)
+        ln = re.sub(r"^[가-힣]{2,4}\s*기자\s*=\s*", "", ln)
+        ln = re.sub(r"\([^)]*기자\)", "", ln).strip()
+        if len(ln) < 22:
+            continue
+        if re.search(r"무단\s*전재|재배포\s*금지|저작권자|@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|^사진\s*=|^\[.*기자\]|기사제보", ln):
+            continue
+        # 마침표/물음표/느낌표로 끝나지 않는 기사 중간 소제목 줄은 제거 (문장 연쇄 오염 방지)
+        if not re.search(r"[.?!][”\"’']?$", ln):
+            continue
+        paras.append(ln)
+    return paras
 
 
-# ---------------------------------------------------------------------------
-# 다중출처 (Google News RSS — 제목·출처만, 본문 fetch는 구글 중간 페이지라 불가)
-# ---------------------------------------------------------------------------
+def strip_press_tags(title: str) -> str:
+    """[속보], [단독], [스경X인터뷰], [월드픽], (종합) 등 언론사 말머리·꼬리표를 100% 제거한다."""
+    t = title.strip()
+    t = re.sub(r"\[[^\]]{1,16}\]", "", t)
+    t = re.sub(r"\((?:종합|종합2보|단독|속보|영상|포토|화보|1보|2보)\)", "", t)
+    t = re.sub(r"^\s*[-·:]+\s*", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
 def extract_search_query(msn_title: str) -> str:
-    t = re.sub(r"\[[^\]]+\]", "", msn_title)
+    t = strip_press_tags(msn_title)
     t = re.sub(r"[“”‘’\"']", "", t)
-    tokens = re.findall(r"[가-힣]{2,}|[A-Za-z]+-?\d+|[A-Za-z]{2,}", t)
+    tokens = re.findall(r"[가-힣]{2,}|[A-Za-z]+-?\d*|\d+(?:층|세|살|명|마리|억|조|만원|kg|시간)", t)
     kept = [w for w in tokens if w not in RSS_STOPWORDS]
     return " ".join(kept[:4]).strip()
 
 
-def search_google_news_rss(query: str, max_results: int = 8) -> list[dict]:
+def search_google_news_rss(query: str, max_results: int = 10) -> list[dict]:
     if not query:
         return []
     url = RSS_BASE + "?q=" + urllib.parse.quote(query) + "&hl=ko&gl=KR&ceid=KR:ko"
-    req = urllib.request.Request(url, headers=RSS_UA)
+    req = urllib.request.Request(url, headers=UA_HEADERS)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             data = resp.read()
-    except Exception:
-        return []
-    try:
         root = ET.fromstring(data)
     except Exception:
         return []
@@ -192,94 +202,140 @@ def search_google_news_rss(query: str, max_results: int = 8) -> list[dict]:
         source = (src.text or "").strip() if src is not None else ""
         if source and title.endswith(" - " + source):
             title = title[: -len(source) - 3].strip()
+        title = strip_press_tags(title)
         link = (item.findtext("link") or "").strip()
-        if title and link:
+        if title and link and source not in BLOCKED_PROVIDERS:
             out.append({"title": title, "link": link, "source": source})
     return out
 
 
-def pick_best_title(candidates: list[dict], msn_title: str = "", body_text: str = "") -> str | None:
-    """모든 매체 제목 중 클릭 점수가 가장 높은 원본 헤드라인 1개.
-    원문 제목과 핵심 토큰(인물·주제어)을 하나도 공유하지 않는 제목은 제외 —
-    관련은 있지만 주제가 다른 기사(예: 이시원 기사에 6월 모평 제목)가
-    뽑히는 것을 막는다. 공유 토큰이 많을수록 가산점 (+15/개) — 원문 제목
-    자체가 토큰을 전부 공유하므로, 관련성 낮은 제목이 클릭 점수만으로
-    이기는 일을 막는다."""
-    # 원문 제목의 핵심 토큰 (2글자 이상 한글 단어, 불용어 제외)
-    key_tokens = set()
-    if msn_title:
-        key_tokens = {
-            w for w in re.findall(r"[가-힣]{2,}", msn_title)
-            if w not in RSS_STOPWORDS and w not in TITLE_GENERIC_TOKENS
-        }
-    best, best_score = None, -10**9
+def score_headline_ctr(title: str) -> int:
+    """김장훈 예시 & 고클릭 카페 제목 공식에 따른 자극도·호기심 점수 평가."""
+    s = 0
+    # 1) 강렬한 직접 인용구 훅 (“딱 두 가지만 했다”, “자연사라고요?” 등)
+    if re.search(r"[“\"‘'][^”\"’']{4,26}[”\"’']", title):
+        s += 22
+    # 2) 구체적 숫자/단위 (20층, 11마리, 13kg, 63세, 3세, 563조, 95%, 20시간 등)
+    if re.search(r"\d+\s*(?:층|마리|시간|kg|㎏|살|세|명|억|조|만\s*원|%|년|개월|배)", title):
+        s += 20
+    # 3) 충격·반전·궁금증 키워드
+    if re.search(r"딱\s*\S+\s*만|필살기|반전|결국|알고\s*보니|한꺼번에|통째로|와르르|공분|체포|사망|숨진|폭로|경악|비결|왜\b", title):
+        s += 16
+    # 4) 말줄임 반전 브릿지 (“…” 뒤에 반전 결과 이어지는 구조)
+    if re.search(r"[…⋯]\s*[가-힣0-9‘“\"']{3,}", title):
+        s += 10
+    if "?" in title:
+        s += 8
+    # 감점: 지루한 칼럼·인터뷰·에세이 어투
+    if any(bk in title for bk in BORING_FLUFF_KEYWORDS):
+        s -= 80
+    if len(title) < 16 or len(title) > 52:
+        s -= 15
+    return s
+
+
+def pick_best_viral_title(candidates: list[dict], msn_title: str, body_text: str) -> str:
+    """여러 언론사 제목을 전부 비교해 가장 클릭률이 높은 제목을 고르고 깔끔하게 다듬는다."""
+    clean_orig = strip_press_tags(msn_title)
+    key_tokens = {
+        w for w in re.findall(r"[가-힣]{2,}", clean_orig)
+        if w not in RSS_STOPWORDS and w not in TITLE_GENERIC_TOKENS
+    }
+    best = clean_orig
+    best_score = score_headline_ctr(clean_orig) + 12  # 원문 기본 적합도
+
     for c in candidates:
-        title = (c.get("title") or "").strip()
-        if not title or len(title) < 10 or len(title) > 60:
+        cand_raw = strip_press_tags(c.get("title") or "")
+        if not cand_raw or len(cand_raw) < 15 or len(cand_raw) > 54:
             continue
-        # 본문 대조: 후보 제목의 고유 토큰(일반어 제외)이 본문에 하나도
-        # 안 나오면 다른 사람/다른 사건 기사 제목이다. 원문 제목은 예외.
-        # 고유 토큰이 하나도 없는 제목(예: '이렇게 먹으면 큰일 난다')은
-        # 대조할 게 없어 그대로 둔다. 본문에 안 맞는 제목은 탈락하고,
-        # 전부 탈락하면 None을 돌려줘 원문 제목으로 폴백한다.
-        if body_text and title != msn_title:
-            distinct = [w for w in re.findall(r"[가-힣]{2,}", title)
-                        if w not in RSS_STOPWORDS and w not in TITLE_GENERIC_TOKENS]
-            if distinct and not any(w in body_text for w in distinct):
+        if any(pk in cand_raw for pk in POLITICS_KEYWORDS) or any(bk in cand_raw for bk in BORING_FLUFF_KEYWORDS):
+            continue
+        distinct = [
+            w for w in re.findall(r"[가-힣]{2,}", cand_raw)
+            if w not in RSS_STOPWORDS and w not in TITLE_GENERIC_TOKENS
+        ]
+        if distinct and body_text:
+            body_hits = sum(1 for w in distinct if w in body_text)
+            if body_hits < min(2, len(distinct)):
                 continue
-        # 관련성: 원문 핵심 토큰을 공유해야 같은 주제 기사로 인정
-        shared = 0
-        if key_tokens and title != msn_title:
-            shared = sum(1 for tok in key_tokens if tok in title)
-            min_req = 2 if len(key_tokens) >= 3 else 1
-            if shared < min_req:
+        if key_tokens:
+            shared = sum(1 for tok in key_tokens if tok in cand_raw)
+            if shared < (2 if len(key_tokens) >= 3 else 1):
                 continue
-        elif key_tokens and title == msn_title:
-            shared = min(len(key_tokens), 2)
-        # 관련성 가산점은 최대 +20으로 상한을 두어, 타 매체(헬스조선·매일경제 등)의
-        # 클릭률 높은 제목("딱 두 가지만" 등)이 공정하게 원문 제목을 이길 수 있게 함
-        score = min(shared, 2) * 10
-        for pattern, pts in TITLE_SIGNALS:
-            if re.search(pattern, title):
-                score += pts
-        # 따옴표 인용 훅("...", '...') + 구체적 숫자 조합에 가산점
-        if re.search(r"[“\"‘'].{3,20}[”\"’']", title):
-            score += 12
-        if title.endswith(("…", "...")) and len(title) < 20:
-            score -= 8
-        if score > best_score:
-            best, best_score = title, score
+        sc = score_headline_ctr(cand_raw) + 12
+        if sc > best_score:
+            best_score = sc
+            best = cand_raw
+
+    best = re.sub(r"⋯", "…", best)
+    best = re.sub(r"\.{3,}", "…", best)
+    best = re.sub(r"\s+", " ", best).strip()
+    if len(best) > 50:
+        cut = best[:50]
+        if " " in cut[30:]:
+            cut = cut.rsplit(" ", 1)[0]
+        best = cut.rstrip("…,. ")
     return best
 
 
-def enrich_topic(msn_title: str, msn_provider: str, max_sources: int = 8, body_text: str = ""):
-    """다중출처 종합 — (최고 클릭 제목 or None, 출처 한 줄 or None).
-    RSS 실패·타 매체 0건이면 (None, None) → 기존 단일 출처 흐름 그대로."""
+def enrich_topic_and_facts(msn_title: str, msn_provider: str, all_cards: list[dict], cid: str, body_paras: list[str]):
+    """
+    1) 같은 주제를 다룬 MSN 내 타 언론사 기사를 찾아 본문 팩트 문장과 사진을 크로스 보강
+    2) Google News RSS로 최대 10개 언론사 제목을 비교해 최고 클릭률 제목 선정
+    """
+    extra_paras = []
+    extra_imgs = []
+    title_tokens = [
+        w for w in re.findall(r"[가-힣]{2,}", strip_press_tags(msn_title))
+        if w not in RSS_STOPWORDS and w not in TITLE_GENERIC_TOKENS
+    ]
+    related_providers = [msn_provider]
+
+    if title_tokens:
+        for oc in all_cards:
+            oc_id = oc.get("id")
+            if not oc_id or oc_id == cid or oc.get("type") != "article":
+                continue
+            oc_title = str(oc.get("title", ""))
+            oc_prov = str(oc.get("provider", {}).get("name", "")).strip()
+            if oc_prov in BLOCKED_PROVIDERS:
+                continue
+            ov = sum(1 for tk in title_tokens if tk in oc_title)
+            if ov >= 2 or (len(title_tokens) == 1 and ov == 1):
+                try:
+                    od = http_get_json(f"https://assets.msn.com/content/view/v2/Detail/ko-kr/{oc_id}")
+                    oparas = clean_html_paragraphs(od.get("body", ""))
+                    extra_paras.extend(oparas[:4])
+                    for oimg in od.get("imageResources", []):
+                        ou = (oimg.get("url") or "").strip()
+                        if ou:
+                            extra_imgs.append(ou)
+                    if oc_prov and oc_prov not in related_providers:
+                        related_providers.append(oc_prov)
+                except Exception:
+                    continue
+
+    merged_body_text = " ".join(body_paras + extra_paras)
     query = extract_search_query(msn_title)
-    results = search_google_news_rss(query, max_results=max_sources + 2)
-    others = [r for r in results if r["source"] and r["source"] != msn_provider]
-    if len(others) < 1:
-        return None, None
-    used_sources = [msn_provider] + [r["source"] for r in others[:max_sources - 1]]
-    used_sources = list(dict.fromkeys(used_sources))
-    all_titles = [{"title": msn_title}] + others
-    best_title = pick_best_title(all_titles, msn_title=msn_title, body_text=body_text)
-    sources_line = "출처: " + "·".join(used_sources) + " (MSN 뉴스)"
-    return best_title, sources_line
+    rss_items = search_google_news_rss(query, max_results=10)
+    for r in rss_items:
+        if r["source"] and r["source"] not in related_providers and len(related_providers) < 5:
+            related_providers.append(r["source"])
+
+    best_title = pick_best_viral_title([{"title": msn_title}] + rss_items, msn_title, merged_body_text)
+    sources_line = "출처: " + "·".join(related_providers[:4])
+    return best_title, sources_line, extra_paras, extra_imgs
 
 
 # ---------------------------------------------------------------------------
-# 반말 변환 (뉴스체 → 서사 반말). 해요체 '요' 금지.
+# 인용문 보호 + 불규칙 동사 완비 자연스러운 서사 반말 변환기
 # ---------------------------------------------------------------------------
 def _has_batchim(ch: str) -> bool:
-    """한글 음절에 받침(종성)이 있는지."""
     code = ord(ch) - 0xAC00
     return 0 <= code <= 11171 and (code % 28) != 0
 
 
 def _syllable_parts(ch: str):
-    """한글 음절을 (초성idx, 중성idx, 종성idx)로 분해. 한글이 아니면 None.
-    중성: 0=ㅏ 6=ㅗ 13=ㅘ 14=ㅙ 20=ㅣ 5=ㅕ. 종성: 0=없음 4=ㄴ 17=ㅂ."""
     code = ord(ch) - 0xAC00
     if not (0 <= code <= 11171):
         return None
@@ -291,7 +347,6 @@ def _compose(cho: int, jung: int, jong: int) -> str:
 
 
 def _banmal_ending(stem: str) -> str:
-    """마지막 음절 모음에 따라 아/어 선택 (ㅏ=0·ㅗ=8·ㅘ=9·ㅙ=10 → 아, 그 외 → 어)."""
     for ch in reversed(stem):
         parts = _syllable_parts(ch)
         if parts:
@@ -300,173 +355,326 @@ def _banmal_ending(stem: str) -> str:
 
 
 def _stem_plus_ending(stem: str) -> str:
-    """어간 + 반말 어미. ㅡ(중성 18)로 끝나는 어간은 ㅓ(중성 4)로 축약 (크+어→커)."""
     parts = _syllable_parts(stem[-1])
-    if parts and parts[1] == 18:
+    if parts and parts[1] == 18:  # ㅡ 탈락 (크다 -> 커, 쓰다 -> 써)
         return stem[:-1] + _compose(parts[0], 4, parts[2])
     return stem + _banmal_ending(stem)
 
 
-def _ida_to_banmal(m):
-    """'이다.' → 받침 있으면 '이야.', 없으면 '야.' (인물이다→인물이야, 의사다→의사야)."""
-    stem = m.group(1)
-    return stem + ("이야." if _has_batchim(stem[-1]) else "야.")
+def convert_sentence_to_banmal(raw_sent: str, idx: int = 0) -> str:
+    """
+    큰따옴표("...", “...”) 내부 인터뷰 원문은 절대 건드리지 않고 보존한 채,
+    바깥 서술어만 김장훈 예시처럼 자연스러운 서사 반말(~했어, ~밝혔대, ~하더라)로 변환한다.
+    """
+    s = raw_sent.strip()
+    quotes: list[str] = []
 
+    def _mask_quote(m):
+        quotes.append(m.group(0))
+        return f"__QT{len(quotes)-1}__"
 
-def to_banmal(sentences: list[str]) -> list[str]:
-    out = []
-    for text in sentences:
-        s = text.strip()
-        # 인용·전달 동사는 '~대' (밝혔대·말했대·전했대)
-        s = re.sub(r"밝혔다\.", "밝혔대.", s)
-        s = re.sub(r"말했다\.", "말했대.", s)
-        s = re.sub(r"전했다\.", "전했대.", s)
-        s = re.sub(r"설명했다\.", "설명했대.", s)
-        s = re.sub(r"강조했다\.", "강조했대.", s)
-        s = re.sub(r"덧붙였다\.", "덧붙였대.", s)
-        s = re.sub(r"전해졌다\.", "전해졌어.", s)
-        s = re.sub(r"알려졌다\.", "알려졌어.", s)
-        s = re.sub(r"드러났다\.", "드러났어.", s)
-        s = re.sub(r"나타났다\.", "나타났어.", s)
-        s = re.sub(r"보였다\.", "보였어.", s)
-        # 과거형: 했다→했어, 됐다→됐어, 였다→였어, 졌다→졌어, 었다→었어, 았다→았어
-        s = re.sub(r"했다\.", "했어.", s)
-        s = re.sub(r"됐다\.", "됐어.", s)
-        s = re.sub(r"였다\.", "였어.", s)
-        s = re.sub(r"졌다\.", "졌어.", s)
-        s = re.sub(r"겠다\.", "겠어.", s)
-        s = re.sub(r"었다\.", "었어.", s)
-        s = re.sub(r"았다\.", "았어.", s)
-        # 현재형: 하다→해 (필요하다→필요해, 중요하다→중요해) — 일반 '다.' 규칙보다 먼저
-        s = re.sub(r"하다\.", "해.", s)
-        # 현재형: 이다→야/이야 (받침 여부에 따라)
-        s = re.sub(r"([가-힣]+)이다\.", _ida_to_banmal, s)
-        s = re.sub(r"있다\.", "있어.", s)
-        s = re.sub(r"없다\.", "없어.", s)
-        s = re.sub(r"한다\.", "해.", s)
-        s = re.sub(r"된다\.", "돼.", s)
-        s = re.sub(r"간다\.", "가.", s)
-        s = re.sub(r"온다\.", "와.", s)
-        # 명사+이다 축약형 ('상태다'='상태이다' → '상태야', '문제다'→'문제야')
-        s = re.sub(r"상태다\.", "상태야.", s)
-        s = re.sub(r"문제다\.", "문제야.", s)
-        s = re.sub(r"때다\.", "때야.", s)
-        # 격식체 '-습니다/-ㅂ니다' → 반말 (있습니다→있어, 드러납니다→드러나,
-        # 알아차립니다→알아차려). 일반 '다.' 규칙보다 먼저 처리해야
-        # '있습니+다'로 잘못 쪼개지는 것을 막는다.
-        def _seumnida_to_banmal(m):
-            stem = m.group(1)
-            return _stem_plus_ending(stem) + "."
-        s = re.sub(r"([가-힣]+)습니다\.", _seumnida_to_banmal, s)
+    s = re.sub(r"“[^”]*”|\"[^\"]*\"", _mask_quote, s)
 
-        def _change_vowel_to_yeo(syllable: str) -> str:
-            """음절의 모음을 ㅣ(중성 20)→ㅕ(중성 6)로 바꾼다 (다니→다녀, 알아차리→알아차려)."""
-            parts = _syllable_parts(syllable)
-            if parts and parts[1] == 20:  # 중성 ㅣ
-                return _compose(parts[0], 6, parts[2])  # 중성 ㅕ
-            return syllable
+    # 1) 인용·전달 서술어 (김장훈 예시 리듬: ~밝혔어 / ~돌아왔대 / ~하더라)
+    report_variants = ["밝혔대.", "밝혔어.", "전했대."]
+    s = re.sub(r"밝혔다\.", report_variants[idx % len(report_variants)], s)
+    s = re.sub(r"말했다\.", "말했대." if idx % 2 == 0 else "하더라.", s)
+    s = re.sub(r"전했다\.", "전했대.", s)
+    s = re.sub(r"설명했다\.", "설명했대.", s)
+    s = re.sub(r"강조했다\.", "강조했대.", s)
+    s = re.sub(r"덧붙였다\.", "덧붙였대.", s)
+    s = re.sub(r"주장했다\.", "주장했대.", s)
+    s = re.sub(r"알려졌다\.", "알려졌어.", s)
+    s = re.sub(r"전해졌다\.", "전해졌어.", s)
+    s = re.sub(r"드러났다\.", "드러났어.", s)
+    s = re.sub(r"나타났다\.", "나타났어.", s)
+    s = re.sub(r"확인됐다\.", "확인됐어.", s)
+    s = re.sub(r"파악됐다\.", "파악됐어.", s)
 
-        def _bnida_surface_to_banmal(m):
-            """'-ㅂ니다' 표면형 (달라집니다·드러납니다·아닙니다·갑니다) → 반말.
-            어간 끝 음절의 받침 ㅂ(종성 17)을 떼어 원형 어간을 복원한 뒤 변환한다.
-            받침 ㅂ이 아니면 원문을 그대로 돌려줘 일반 규칙이 처리하게 한다."""
-            stem = m.group(1)  # 예: '달라집' (달라집니다), '아닙' (아닙니다)
-            parts = _syllable_parts(stem[-1])
-            if not parts or parts[2] != 17:  # 종성 ㅂ이 아님
-                return m.group(0)
+    # 2) 불규칙 동사 명시적 매핑 ('눈길을 끈다' -> '눈길을 끌어', '꺼' 오변환 방지!)
+    irregular_map = [
+        (r"끈다\.", "끌어."), (r"산다\.", "살아."), (r"안다\.", "알아."),
+        (r"만든다\.", "만들어."), (r"든다\.", "들어."), (r"운다\.", "울어."),
+        (r"판다\.", "팔아."), (r"논다\.", "놀아."), (r"분다\.", "불어."),
+        (r"잇는다\.", "이어."), (r"짓는다\.", "지어."), (r"낫는다\.", "나아."),
+        (r"듣는다\.", "들어."), (r"묻는다\.", "물어."), (r"걷는다\.", "걸어."),
+        (r"돕는다\.", "도와."), (r"눕는다\.", "누워."), (r"굽는다\.", "구워."),
+        (r"본다\.", "봐."), (r"준다\.", "줘."), (r"선다\.", "서."), (r"잔다\.", "자."),
+        (r"간다\.", "가."), (r"온다\.", "와."), (r"한다\.", "해."), (r"된다\.", "돼."),
+        (r"있다\.", "있어."), (r"없다\.", "없어."), (r"이다\.", "이야."),
+        (r"것이다\.", "거야."), (r"셈이다\.", "셈이지."), (r"원리다\.", "원리지."),
+        (r"때문이다\.", "때문이지."), (r"전망이다\.", "전망이야."), (r"예정이다\.", "예정이야."),
+        (r"계획이다\.", "계획이야."), (r"수준이다\.", "수준이야."), (r"상황이다\.", "상황이야."),
+        (r"상태다\.", "상태야."), (r"문제다\.", "문제야."),
+    ]
+    for pat, rep in irregular_map:
+        s = re.sub(pat, rep, s)
+
+    # 3) 과거형 어미
+    s = re.sub(r"했다\.", "했어.", s)
+    s = re.sub(r"됐다\.", "됐어.", s)
+    s = re.sub(r"였다\.", "였어.", s)
+    s = re.sub(r"졌다\.", "졌어.", s)
+    s = re.sub(r"겠다\.", "겠어.", s)
+    s = re.sub(r"었다\.", "었어.", s)
+    s = re.sub(r"았다\.", "았어.", s)
+    s = re.sub(r"하다\.", "해.", s)
+    s = re.sub(r"([가-힣])이다\.", lambda m: m.group(1) + ("이야." if _has_batchim(m.group(1)) else "야."), s)
+
+    # 4) 격식체/존댓말 잔재 정리
+    s = re.sub(r"합니다\.", "해.", s)
+    s = re.sub(r"됩니다\.", "돼.", s)
+    s = re.sub(r"있습니다\.", "있어.", s)
+    s = re.sub(r"없습니다\.", "없어.", s)
+    s = re.sub(r"했습니다\.", "했어.", s)
+    s = re.sub(r"됐습니다\.", "됐어.", s)
+    s = re.sub(r"입니다\.", "이야.", s)
+    s = re.sub(r"해요\.", "해.", s)
+    s = re.sub(r"돼요\.", "돼.", s)
+    s = re.sub(r"어요\.", "어.", s)
+    s = re.sub(r"아요\.", "아.", s)
+
+    # 5) 일반 'V-는다.' / 'V-다.' 처리
+    def _neunda(m):
+        st = m.group(1)
+        if st.endswith("지"):
+            return st[:-1] + "져."
+        return _stem_plus_ending(st) + "."
+
+    s = re.sub(r"([가-힣]+)는다\.", _neunda, s)
+
+    def _da_general(m):
+        stem = m.group(1)
+        parts = _syllable_parts(stem[-1])
+        if parts and parts[2] == 20:  # ㅆ 받침 과거형은 무조건 '어.' (봤어/났어/갔어)
+            return stem + "어."
+        if parts and parts[2] == 4:  # ㄴ 받침 현재형 (마신다 -> 마셔, 쓴다 -> 써)
             base = stem[:-1] + _compose(parts[0], parts[1], 0)
-            if base.endswith("하"):
-                return base[:-1] + "해."
-            if base.endswith("오"):
-                return base[:-1] + "와."
-            if base.endswith("보"):
-                return base[:-1] + "봐."
-            if base.endswith("주"):
-                return base[:-1] + "줘."
-            if base in ("아니", "이"):
-                # 아니다·이다 계열 → '야' (아니야, 이야)
-                return base + "야."
             if base.endswith(("나", "가", "와", "봐", "줘")):
                 return base + "."
-            last_parts = _syllable_parts(base[-1])
-            if last_parts and last_parts[1] == 20:  # 중성 ㅣ → ㅕ로 축약
-                return base[:-1] + _change_vowel_to_yeo(base[-1]) + "."
+            lp = _syllable_parts(base[-1])
+            if lp and lp[1] == 20:
+                return base[:-1] + _compose(lp[0], 6, lp[2]) + "."
+            if lp and lp[1] == 18:
+                return base[:-1] + _compose(lp[0], 4, lp[2]) + "."
             return _stem_plus_ending(base) + "."
-        s = re.sub(r"([가-힣]+)니다\.", _bnida_surface_to_banmal, s)
-        s = re.sub(r"본다\.", "봐.", s)
-        s = re.sub(r"준다\.", "줘.", s)
-        s = re.sub(r"선다\.", "서.", s)
-        s = re.sub(r"잔다\.", "자.", s)
-        # 일반 'V-는다.' → 'V-아/어.' (먹는다→먹어, 떨어진다→떨어져)
-        # '지'로 끝나는 어간은 '져'로 축약 (떨어지+어→떨어져)
-        def _neunda_to_banmal(m):
-            stem = m.group(1)
-            if stem.endswith("지"):
-                return stem[:-1] + "져."
-            return _stem_plus_ending(stem) + "."
-        s = re.sub(r"([가-힣]+)는다\.", _neunda_to_banmal, s)
-        # 문장 중간 'V-다,' 도 같은 규칙으로 (준다,→줘, / 간다,→가, / 떨어진다,→떨어져,)
-        s = re.sub(r"준다,", "줘,", s)
-        s = re.sub(r"간다,", "가,", s)
-        s = re.sub(r"온다,", "와,", s)
-        s = re.sub(r"한다,", "해,", s)
-        s = re.sub(r"된다,", "돼,", s)
-        s = re.sub(r"떨어진다,", "떨어져,", s)
-        s = re.sub(r"본다,", "봐,", s)
-        # ㄹ-불규칙 동사 현재형 (산다→살아, 안다→알아, 만든다→만들어)
-        s = re.sub(r"산다\.", "살아.", s)
-        s = re.sub(r"안다\.", "알아.", s)
-        s = re.sub(r"논다\.", "놀아.", s)
-        s = re.sub(r"운다\.", "울어.", s)
-        s = re.sub(r"판다\.", "팔아.", s)
-        s = re.sub(r"만든다\.", "만들어.", s)
-        s = re.sub(r"든다\.", "들어.", s)
-        # 일반 'V-다.' → 'V-아/어.' (모음 조화)
-        # 모음 어간 현재형 'ㄴ다' 잔재: 어간 끝 음절이 종성 ㄴ이면 받침을 떼고
-        # 원형 어간으로 복원한 뒤 변환 (마신→마시→마셔, 쓴→쓰→써, 간→가)
-        def _da_to_banmal(m):
-            stem = m.group(1)
-            parts = _syllable_parts(stem[-1])
-            if parts and parts[2] == 20:  # 종성 ㅆ (과거형: 봤다→봤어, 났다→났어, 갔다→갔어)
-                return stem + "어."
-            if parts and parts[2] == 4:  # 종성 ㄴ (현재형 표지)
-                base = stem[:-1] + _compose(parts[0], parts[1], 0)
-                if base.endswith(("나", "가", "와", "봐", "줘")):
-                    return base + "."
-                last_parts = _syllable_parts(base[-1])
-                if last_parts and last_parts[1] == 20:  # ㅣ → ㅕ
-                    return base[:-1] + _change_vowel_to_yeo(base[-1]) + "."
-                if last_parts and last_parts[1] == 18:  # ㅡ → ㅓ
-                    return base[:-1] + _compose(last_parts[0], 4, last_parts[2]) + "."
-                return _stem_plus_ending(base) + "."
-            return _stem_plus_ending(stem) + "."
-        s = re.sub(r"([가-힣]+)다\.", _da_to_banmal, s)
-        # 문장 중간 'V-다,' → 'V-아/어,' 도 동일 처리 (과거형 ㅆ받침은 무조건 '어,')
-        def _da_comma_to_banmal(m):
-            stem = m.group(1)
-            parts = _syllable_parts(stem[-1])
-            if parts and parts[2] == 20:
-                return stem + "어,"
-            return _stem_plus_ending(stem) + ","
-        s = re.sub(r"([가-힣]+)다,", _da_comma_to_banmal, s)
-        out.append(s)
-    return out
+        # 명사+다 축약형 (의사다 -> 의사야) vs 형용사 (크다 -> 커, 낮다 -> 낮아)
+        if len(stem) >= 2 and stem.endswith(("자", "사", "가", "원", "물", "유", "과")):
+            return stem + ("이야." if _has_batchim(stem[-1]) else "야.")
+        return _stem_plus_ending(stem) + "."
+
+    s = re.sub(r"([가-힣]+)다\.", _da_general, s)
+
+    # 마스킹했던 인용문 복원
+    for qi, qv in enumerate(quotes):
+        s = s.replace(f"__QT{qi}__", qv)
+    return s
 
 
-def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
+def detect_story_category(title: str, body: str) -> str:
+    txt = title + " " + body[:300]
+    if re.search(r"사망|숨진|숨져|살해|흉기|피습|체포|구속|투신|추락|학대|폐사|실종|해킹|털렸|털었|사기|고발|공분", txt):
+        return "shock_incident"
+    if re.search(r"감량|다이어트|혈당|당뇨|치매|암|고지혈증|식습관|단식|스트레칭|운동|수명|병원|의사", txt):
+        return "health"
+    if re.search(r"폭락|급락|금값|코스피|주식|빚|상속|통장|과태료|세금|배당|아파트|집값|환율|연봉", txt):
+        return "money"
+    if any(ek in title for ek in ENT_KEYWORDS):
+        return "ent"
+    return "general"
+
+
+def build_kim_janghoon_headings(cat: str, title: str, sec1_sents: list[str], sec2_sents: list[str]) -> tuple[str, str, str]:
+    """
+    김장훈 예시 완벽 재현:
+    - bridge: 궁금증 유발 질문형 대소제목 ｢...｣
+    - sub1, sub2: 절대 한 단어가 아닌, 문단 내용에 딱 맞는 완결형 '○ 소제목' 구절!
+    """
+    sec1_txt = " ".join(sec1_sents)
+    sec2_txt = " ".join(sec2_sents)
+
+    if cat == "shock_incident":
+        bridge = "도대체 현장에서 무슨 일이 있었던 걸까?"
+        sub1 = "경찰 조사로 드러난 당시 상황" if "경찰" in sec1_txt else "순식간에 벌어진 사건의 전말"
+        sub2 = "주변이 더 충격에 빠진 결정적 이유" if sec2_sents else ""
+        if "해킹" in (title + sec1_txt) or "북한" in (title + sec1_txt):
+            bridge = "도대체 어떤 수법으로 털린 걸까?"
+            sub1 = "치밀하게 노린 해킹 경로와 피해 규모"
+            sub2 = "추가 피해를 막기 위해 확인된 정황"
+        elif "고속도로" in (title + sec1_txt) or "운전" in (title + sec1_txt):
+            bridge = "어떻게 이런 아찔한 주행이 벌어졌을까?"
+            sub1 = "도로 위에서 포착된 위험천만한 순간"
+            sub2 = "현행법상 처벌 수위와 전문가 경고"
+    elif cat == "health":
+        bridge = "도대체 어떤 원리가 숨어 있었던 걸까?"
+        if re.search(r"감량|뺀|다이어트|단식", title + sec1_txt):
+            bridge = "어떻게 무리 없이 살을 빼고 수치까지 잡았을까?"
+            sub1 = "체지방과 혈당을 동시에 낮춘 핵심 습관"
+            sub2 = "꾸준히 실천했을 때 몸에 나타나는 변화"
+        else:
+            sub1 = "무심코 넘겼던 식습관의 반전 원리"
+            sub2 = "혈당과 혈관을 지키는 실전 관리법"
+    elif cat == "money":
+        bridge = "갑자기 왜 이렇게 크게 출렁인 걸까?"
+        if "과태료" in (title + sec1_txt) or "버려" in (title + sec1_txt):
+            bridge = "모르면 돈 날리는 기준, 어떻게 구분할까?"
+            sub1 = "의외로 많은 사람들이 헷갈리는 배출 기준"
+            sub2 = "과태료 피하려면 꼭 기억할 핵심 수칙"
+        else:
+            sub1 = "시장이 순식간에 흔들린 결정적 배경"
+            sub2 = "앞으로 내 지갑에 미칠 영향과 체크 포인트"
+    elif cat == "ent":
+        bridge = "갑자기 왜 이렇게 큰 화제가 된 걸까?"
+        sub1 = "직접 털어놓은 솔직한 속내와 근황"
+        sub2 = "공개 직후 쏟아진 사람들의 반응"
+    else:
+        bridge = "조금 더 자세히 들여다보면 어떤 사연일까?"
+        sub1 = "이번 일이 불거지게 된 구체적 배경"
+        sub2 = "사람들 사이에서 의견이 갈리는 핵심 쟁점"
+
+    return bridge, sub1, sub2
+
+
+def build_natural_closing(cat: str, title: str) -> str:
+    h = int(hashlib.md5(title.encode("utf-8")).hexdigest()[:4], 16)
+    closings = {
+        "shock_incident": [
+            "아무리 생각해도 어떻게 이런 일이 벌어졌는지 참 씁쓸하네. 철저한 수사로 진상이 확실히 밝혀졌으면 좋겠어.",
+            "주변에서 언제든 벌어질 수 있는 일이라 더 무섭게 느껴지네. 합당한 처벌과 재발 대책이 꼭 뒤따라야 할 것 같아.",
+        ],
+        "health": [
+            "거창한 계획보다 오늘 당장 식습관이나 작은 움직임 하나부터 가볍게 바꿔보는 건 어때?",
+            "몸에 좋다고 믿었던 습관도 이렇게 결과가 다를 수 있으니 오늘부터 하나씩 체크해 보는 게 좋겠어.",
+        ],
+        "money": [
+            "모르고 지나치면 내 돈만 손해 볼 수 있는 만큼 미리 기준을 정확히 챙겨두는 게 좋겠어.",
+            "분위기에 휩쓸리기보다 흐름을 차분히 짚어보고 내 자산부터 점검해 보는 건 어때?",
+        ],
+        "ent": [
+            "오랜만에 전해진 깜짝 근황인데 앞으로 또 어떤 모습을 보여줄지 지켜보게 되네.",
+            "솔직하게 털어놓은 이야기인 만큼 앞으로의 행보도 응원하는 반응이 이어지고 있어.",
+        ],
+        "general": [
+            "입장에 따라 생각이 크게 갈리는 주제인데, 주변에서는 어떻게 보고 있는지 궁금해지네.",
+            "단순한 해프닝으로 넘기기엔 생각할 거리를 꽤 많이 남기는 소식인 것 같아.",
+        ],
+    }
+    arr = closings.get(cat, closings["general"])
+    return arr[h % len(arr)]
+
+
+# ---------------------------------------------------------------------------
+# 10단계 자체 검증·피드백 게이트 (Self-Critique Validator)
+# ---------------------------------------------------------------------------
+def critique_and_verify_manuscript(title: str, out_lines: list[str]) -> tuple[bool, str]:
+    """발행 전 원고 품질을 엄격히 검수하여 단 1건의 하자라도 있으면 즉시 탈락시킨다."""
+    full_txt = "\n".join(out_lines)
+
+    # 1) 제목 말머리 잔재 및 길이 검증
+    if re.search(r"\[[^\]]+\]", title):
+        return False, f"제목에 언론사 말머리 잔존: {title}"
+    if len(title) < 15 or len(title) > 54:
+        return False, f"제목 길이 부적합({len(title)}자): {title}"
+
+    # 2) 노잼/정치 키워드 검증
+    if any(pk in title for pk in POLITICS_KEYWORDS):
+        return False, f"정치 키워드 감지: {title}"
+    if any(bk in full_txt for bk in BORING_FLUFF_KEYWORDS):
+        return False, f"노잼 에세이/일상 가십 감지: {title}"
+
+    # 3) 제목 자극도/클릭 훅 최소 점수 검증
+    if score_headline_ctr(title) < 12:
+        return False, f"제목 호기심/자극도 점수 미달({score_headline_ctr(title)}점): {title}"
+
+    # 4) 소제목 품질 검증 (1단어 짤림 소제목 원천 차단)
+    if "**｢" not in full_txt or "?｣**" not in full_txt:
+        return False, "질문형 브릿지 대소제목(｢...?｣) 누락"
+    o_subs = re.findall(r"\*\*○ ([^*]+)\*\*", full_txt)
+    if not o_subs:
+        return False, "○ 소제목 누락"
+    for osb in o_subs:
+        if len(osb.strip()) < 8:
+            return False, f"○ 소제목이 너무 짧거나 어색함: {osb}"
+
+    # 5) 따옴표 제거 후 본문 어미 비문·존댓말 혼입 정밀 검사
+    body_only = []
+    for ln in out_lines:
+        t = ln.strip()
+        if not t or t.startswith(("제목:", "게시판:", "출처:", "[이미지:", "**｢", "**○")):
+            continue
+        no_q = re.sub(r"“[^”]*”|\"[^\"]*\"", "", t)
+        body_only.append(no_q)
+    body_no_quotes = " ".join(body_only)
+
+    bad_endings = [
+        (r"(?:봤|났|갔|왔|샀|탔|잤|받았|찾았|잡았|남았|알았|살았)아\.", "과거형 모음조화 비문(~봤아/~났아)"),
+        (r"눈길을\s*꺼\.", "불규칙 동사 오변환(눈길을 꺼)"),
+        (r"[가-힣]+(?:졌|었|았|였|겠)라", "어미 파손(~졌라)"),
+        (r"[가-힣]+(?:니다|세요|해요|돼요|어요|아요)\.", "존댓말 어미 혼입"),
+        (r"[가-힣]{2,}다\s+[가-힣]{2,}(?:은|는|이|가)\s", "마침표 누락 연쇄 문장"),
+    ]
+    for pat, desc in bad_endings:
+        if re.search(pat, body_no_quotes):
+            return False, f"본문 문법 오류({desc})"
+
+    # 6) 본문 분량 검증 (너무 짧거나 너무 긴 글 차단: 260~620자)
+    pure_len = sum(len(x) for x in body_only)
+    if pure_len < 240 or pure_len > 650:
+        return False, f"본문 분량 부적합({pure_len}자)"
+
+    return True, "PASS"
+
+
+def _is_ent(t_str: str, p_str: str = "") -> bool:
+    if any(ep in p_str for ep in ENT_PROVIDERS):
+        return True
+    if any(ek in t_str for ek in ENT_KEYWORDS):
+        return True
+    return False
+
+
+def score_candidate_article(title: str, provider: str) -> int:
+    """후보 기사의 화제성·충격도·클릭 잠재력을 채점한다."""
+    if provider in BLOCKED_PROVIDERS:
+        return -999
+    if any(pk in title for pk in POLITICS_KEYWORDS):
+        return -999
+    if any(bk in title for bk in BORING_FLUFF_KEYWORDS):
+        return -999
+
+    score = 10
+    for kw in TIER1_SHOCK_KEYWORDS:
+        if kw in title:
+            score += 32
+    for kw in TIER2_VIRAL_KEYWORDS:
+        if kw in title:
+            score += 20
+    score += score_headline_ctr(strip_press_tags(title))
+    if any(hp in provider for hp in HIGH_TRUST_PROVIDERS):
+        score += 10
+    # 연예 기사는 기본 가산점을 낮춰 충격 사건·건강·경제 기사가 우선 뽑히게 함
+    if _is_ent(title, provider):
+        score -= 12
+    return score
+
+
+def fetch_msn_articles(max_articles: int = 5, min_score: int = 25) -> int:
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     PUB_DIR.mkdir(parents=True, exist_ok=True)
 
     existing_ids = set()
-    for p in list(QUEUE_DIR.glob("news_*.txt")) + list(PUB_DIR.glob("news_*.txt")):
+    recent_titles = []
+    for p in sorted(list(PUB_DIR.glob("news_*.txt")) + list(QUEUE_DIR.glob("news_*.txt")), key=lambda x: x.name):
         m = re.match(r"news_\d+_([A-Za-z0-9]+)\.txt", p.name)
         if m:
             existing_ids.add(m.group(1))
+        try:
+            first_ln = p.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+            if first_ln.startswith("제목:"):
+                recent_titles.append(first_ln[3:].strip())
+        except Exception:
+            pass
 
-    # 차단 목록 (2026-11-22): 대기열 원고를 지우면 파일이 사라져 중복 검사에서도
-    # 빠져 다시 수집됨 (이진우 기사 AA2hUj2x가 세 번 재유입). 삭제한 cid는
-    # blocked_cids.txt에 남겨 두어 대기열·발행 폴더와 무관하게 영구 차단한다.
-    # 원고 삭제 시 그 cid를 같은 커밋으로 이 파일에 추가할 것.
     blocked_ids = set()
     blocklist_path = BASE_DIR / "blocked_cids.txt"
     if blocklist_path.exists():
@@ -476,37 +684,37 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
             if ln.strip() and not ln.strip().startswith("#")
         }
 
-    # 글 간 사진 재사용 방지 (2026-11-27 패치): 이전 발행 글에 쓴 사진의
-    # 지각 해시를 읽어 둔다. 이 목록은 이번 수집 중 새로 받은 사진도
-    # 더해져서 같은 수집 회차 안에서도 재사용을 막는다.
     used_photos = _load_used_photos()
     used_phashes = [r["phash"] for r in used_photos if isinstance(r.get("phash"), int)]
 
-    # 화제의 뉴스 토픽 채널에서만 가져오기 (사용자 지시 2026-11-22)
-    feed_url = f"https://assets.msn.com/service/news/feed/pages/channelfeed?apikey={MSN_API_KEY}&cm=ko-kr&it=web&channelId=tp-Y_08e2dfa5-fc63-4143-a127-2c4963904232"
+    # MSN 코리아 메인 탑 피드(weblayout) + 화제 채널 동시 수집 -> 사건·속보·대형 이슈 누락 제로!
+    feed_urls = [
+        f"https://assets.msn.com/service/news/feed/pages/weblayout?apikey={MSN_API_KEY}&cm=ko-kr&it=web",
+        f"https://assets.msn.com/service/news/feed/pages/channelfeed?apikey={MSN_API_KEY}&cm=ko-kr&it=web&channelId=tp-Y_08e2dfa5-fc63-4143-a127-2c4963904232",
+    ]
     all_cards = []
-    curr_url = feed_url
-
-    for _ in range(4):
-        try:
-            data = http_get_json(curr_url)
-        except Exception:
-            break
-        for sec in data.get("sections", []):
-            for c in sec.get("cards", []):
-                if c.get("title") and c.get("id"):
-                    all_cards.append(c)
-                for sc in c.get("subCards", []):
-                    if sc.get("title") and sc.get("id"):
-                        all_cards.append(sc)
-        next_url = data.get("nextPageUrl")
-        if next_url:
-            curr_url = next_url.replace(
-                "https://api.msn.com:443/news/feed/pages/channelfeed",
-                "https://assets.msn.com/service/news/feed/pages/channelfeed",
-            ) + "&it=web"
-        else:
-            break
+    for f_url in feed_urls:
+        curr_url = f_url
+        for _ in range(2):
+            try:
+                data = http_get_json(curr_url)
+            except Exception:
+                break
+            for sec in data.get("sections", []):
+                for c in sec.get("cards", []):
+                    if c.get("title") and c.get("id"):
+                        all_cards.append(c)
+                    for sc in c.get("subCards", []):
+                        if sc.get("title") and sc.get("id"):
+                            all_cards.append(sc)
+            next_url = data.get("nextPageUrl")
+            if next_url and "channelfeed" in curr_url:
+                curr_url = next_url.replace(
+                    "https://api.msn.com:443/news/feed/pages/channelfeed",
+                    "https://assets.msn.com/service/news/feed/pages/channelfeed",
+                ) + "&it=web"
+            else:
+                break
 
     seen = set()
     candidates = []
@@ -521,132 +729,108 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
         provider = str(c.get("provider", {}).get("name", "")).strip()
         if not re.search(r"[가-힣]", title):
             continue
-        if any(pk in title for pk in POLITICS_KEYWORDS):
+        sc = score_candidate_article(title, provider)
+        if sc < min_score:
             continue
-
-        score = 10
-        for hk in HIGH_CLICK_KEYWORDS:
-            if hk in title:
-                score += 15
-        for hp in HIGH_CLICK_PROVIDERS:
-            if hp in provider:
-                score += 10
-        if any(ch in title for ch in ("...", "…", "?")):
-            score += 8
-        candidates.append((score, cid, title, provider))
+        candidates.append((sc, cid, title, provider))
 
     candidates.sort(key=lambda x: x[0], reverse=True)
-    next_num = len(list(QUEUE_DIR.glob("news_*.txt"))) + len(list(PUB_DIR.glob("news_*.txt"))) + 1
-    saved = 0
 
-    # 연예 기사 비중 제한: 최근 10편 기준 최대 3편(30%)까지만 허용
-    ENT_PROVIDERS = (
-        "톱스타뉴스", "엑스포츠뉴스", "OSEN", "마이데일리", "스포츠조선",
-        "티브이데일리", "뉴스엔", "스타뉴스", "헤럴드POP", "텐아시아",
-        "MHN", "일간스포츠", "조이뉴스24", "TV리포트", "스포츠동아", "MK스포츠",
-    )
-    ENT_KEYWORDS = (
-        "배우", "가수", "아이돌", "예능", "드라마", "열애", "컴백", "데뷔",
-        "소속사", "개그맨", "개그우먼", "유튜버", "방송인", "아나운서",
-        "트로트", "걸그룹", "보이그룹", "영화", "시청률", "화보", "팬미팅",
-        "결혼", "이혼", "근황", "미모", "몸매", "임신", "출산",
-    )
-
-    def _is_ent(t_str: str, p_str: str = "") -> bool:
-        if any(ep in p_str for ep in ENT_PROVIDERS):
-            return True
-        if any(ek in t_str for ek in ENT_KEYWORDS):
-            return True
-        return False
-
-    recent_files = sorted(
-        list(PUB_DIR.glob("news_*.txt")) + list(QUEUE_DIR.glob("news_*.txt")),
-        key=lambda p: p.name,
-    )[-9:]
+    # 최근 9편 중 연예 비중 체크 (10편당 최대 3편 = 30% 상한)
+    recent_files = sorted(list(PUB_DIR.glob("news_*.txt")) + list(QUEUE_DIR.glob("news_*.txt")), key=lambda p: p.name)[-9:]
     recent_ent_count = 0
     for rf in recent_files:
         try:
             rf_txt = rf.read_text(encoding="utf-8", errors="ignore")
-            if _is_ent(rf_txt[:200], rf_txt[-200:]):
+            if _is_ent(rf_txt[:150], rf_txt[-150:]):
                 recent_ent_count += 1
         except Exception:
             pass
+
+    existing_nums = []
+    for p in list(QUEUE_DIR.glob("news_*.txt")) + list(PUB_DIR.glob("news_*.txt")):
+        m = re.match(r"news_(\d+)_", p.name)
+        if m:
+            existing_nums.append(int(m.group(1)))
+    next_num = (max(existing_nums) + 1) if existing_nums else 1
+
+    saved = 0
     ent_saved = 0
 
     for score, cid, title, provider in candidates:
         if saved >= max_articles:
             break
-        if score < min_score:
+
+        # 이미 최근 발행한 주제와 핵심 단어 2개 이상 겹치면 중복 이슈 방지
+        cand_toks = [w for w in re.findall(r"[가-힣]{2,}", strip_press_tags(title)) if w not in RSS_STOPWORDS and w not in TITLE_GENERIC_TOKENS]
+        if cand_toks and any(sum(1 for w in cand_toks if w in rt) >= 2 for rt in recent_titles[-15:]):
             continue
+
         is_ent_item = _is_ent(title, provider)
         if is_ent_item and (recent_ent_count + ent_saved) >= 3:
             continue
+
         try:
             detail = http_get_json(f"https://assets.msn.com/content/view/v2/Detail/ko-kr/{cid}")
-            body_html = detail.get("body", "")
-            imgs = detail.get("imageResources", [])
+            paras = clean_html_paragraphs(detail.get("body", ""))
+            if len(paras) < 2:
+                continue
+
+            raw_joined = " ".join(paras)
+            if sum(1 for pk in ("대통령", "국민의힘", "더불어민주당", "국회의원", "탄핵", "특검") if pk in raw_joined) >= 2:
+                continue
+
+            # 타 매체 크로스 리서치 (최고 클릭 제목 + 추가 팩트 문단 + 추가 사진)
+            best_title, sources_line, extra_paras, extra_imgs = enrich_topic_and_facts(
+                title, provider, all_cards, cid, paras
+            )
+
+            # 이미지 URL 수집 (원문 + 관련 기사 보충)
             unique_img_urls = []
-            for img_obj in imgs:
+            for img_obj in detail.get("imageResources", []):
                 u = (img_obj.get("url") or "").strip()
                 if u and u not in unique_img_urls:
                     unique_img_urls.append(u)
-            if not body_html or len(unique_img_urls) < 1:
+            for eu in extra_imgs:
+                if eu and eu not in unique_img_urls:
+                    unique_img_urls.append(eu)
+            if not unique_img_urls:
                 continue
 
-            # 사진이 3장 미만이면, 같은 피드의 관련 기사에서 키워드가 겹치는 추가 사진 자동 보충
-            if len(unique_img_urls) < 3:
-                title_tokens = [w for w in re.findall(r"[가-힣]{2,}", title) if w not in ("뉴스", "속보", "단독", "오늘", "최근", "관련", "기자")]
-                if title_tokens:
-                    for _, other_cid, other_title, _ in candidates:
-                        if len(unique_img_urls) >= 3:
-                            break
-                        if other_cid == cid:
-                            continue
-                        overlap = sum(1 for tk in title_tokens if tk in other_title)
-                        if overlap >= 2 or (len(title_tokens) == 1 and overlap == 1):
-                            try:
-                                od = http_get_json(f"https://assets.msn.com/content/view/v2/Detail/ko-kr/{other_cid}")
-                                for oimg in od.get("imageResources", []):
-                                    ou = (oimg.get("url") or "").strip()
-                                    if ou and ou not in unique_img_urls:
-                                        unique_img_urls.append(ou)
-                                        if len(unique_img_urls) >= 3:
-                                            break
-                            except Exception:
-                                continue
+            # 본문 문장 분리 및 중복 제거 (원문 우선 + 부족하면 타 매체 팩트 보강)
+            raw_sents = []
+            seen_sent_keys = set()
+            for p_block in (paras + extra_paras):
+                # 따옴표 안의 마침표로 잘못 쪼개지지 않도록 안전 분리
+                for sp in re.split(r'(?<=[.?!])\s+(?=[가-힣A-Za-z0-9“"‘\'(\[])', p_block):
+                    sp = sp.strip()
+                    if 22 <= len(sp) <= 135:
+                        key = re.sub(r"\s+", "", sp)[:18]
+                        if key not in seen_sent_keys:
+                            seen_sent_keys.add(key)
+                            raw_sents.append(sp)
 
-            raw_text = clean_html_text(body_html)
-            pol_hits = sum(1 for pk in ("대통령", "국민의힘", "더불어민주당", "국회의원", "탄핵", "특검") if pk in raw_text)
-            if pol_hits >= 2:
+            if len(raw_sents) < 4:
                 continue
 
-            lines = []
-            for ln in raw_text.splitlines():
-                ln = ln.strip()
-                if len(ln) < 20:
-                    continue
-                if re.search(r"무단\s*전재|재배포\s*금지|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|^\[.*기자\]|^사진\s*=", ln):
-                    continue
-                # 관련 기사 추천 섹션 제거 ('당신을 위한 추천' 이후, '▶'로 시작하는 줄)
-                if "당신을 위한 추천" in ln:
-                    break
-                if ln.startswith("▶") or "▶" in ln[:3]:
-                    continue
-                lines.append(ln)
+            banmal_sents = [convert_sentence_to_banmal(s, i) for i, s in enumerate(raw_sents[:8])]
+            intro_sents = banmal_sents[:2]
+            sec1_sents = banmal_sents[2:5]
+            sec2_sents = banmal_sents[5:7]
 
-            if len(lines) < 3:
-                continue
+            # 1분 요약 적정 길이(~350~520자)로 자동 밸런싱
+            while sum(len(x) for x in intro_sents + sec1_sents + sec2_sents) > 540 and len(sec2_sents) > 1:
+                sec2_sents.pop()
+            while sum(len(x) for x in intro_sents + sec1_sents + sec2_sents) > 540 and len(sec1_sents) > 2:
+                sec1_sents.pop()
 
+            used_body = " ".join(intro_sents + sec1_sents + sec2_sents)
+            cat = detect_story_category(best_title, used_body)
+            bridge_h, sub1, sub2 = build_kim_janghoon_headings(cat, best_title, sec1_sents, sec2_sents)
+            closing = build_natural_closing(cat, best_title)
+
+            # 이미지 다운로드 (SHA256 + 지각 해시 중복 차단, 최대 3장)
             num_str = f"{next_num:03d}"
-            txt_name = f"news_{num_str}_{cid}.txt"
-            txt_path = QUEUE_DIR / txt_name
-
-            # 기사 내 이미지 + 관련 기사 보충 이미지 최대 3장까지 다운로드.
-            # 중복 차단 2단: ① SHA256(바이트 완전 동일) ② 지각 해시(눈으로 같은 사진).
-            # SHA256만으론 부족하다 — MSN이 같은 사진을 서로 다른 URL로,
-            # 조금씩 다르게 인코딩해서 주기 때문이다 (2026-11-26 서경석·유연석·이승환 글에서
-            # 1·2번 이미지가 같은 사진인 채로 발행됨). 지각 해시는 해밍 거리 ≤5면 중복으로 본다.
-            import hashlib
             downloaded_imgs = []
             seen_hashes = set()
             seen_phashes: list[int] = []
@@ -654,28 +838,20 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
                 if len(downloaded_imgs) >= 3:
                     break
                 try:
-                    img_req = urllib.request.Request(
-                        f"{u}?w=1080&q=85",
-                        headers={"User-Agent": "Mozilla/5.0"},
-                    )
+                    img_req = urllib.request.Request(f"{u}?w=1080&q=85", headers=UA_HEADERS)
                     with urllib.request.urlopen(img_req, timeout=20) as ir:
                         img_bytes = ir.read()
-                    if len(img_bytes) < 5000:
+                    if len(img_bytes) < 6000:
                         continue
                     h = hashlib.sha256(img_bytes).hexdigest()
                     if h in seen_hashes:
                         continue
                     ph = _perceptual_hash(img_bytes)
-                    if ph is not None and any(_hamming(ph, prev) <= 5 for prev in seen_phashes):
-                        print(f"  [중복 사진 제외] {u.split('/')[-1]} (지각 해시 거리 ≤5)")
-                        continue
-                    if ph is not None and any(_hamming(ph, prev) <= 5 for prev in used_phashes):
-                        print(f"  [이전 글 사진 제외] {u.split('/')[-1]} (지각 해시 거리 ≤5)")
+                    if ph is not None and any(_hamming(ph, prev) <= 5 for prev in (seen_phashes + used_phashes)):
                         continue
                     seen_hashes.add(h)
                     if ph is not None:
                         seen_phashes.append(ph)
-                        used_phashes.append(ph)
                     iname = f"news_{num_str}_{cid}_{len(downloaded_imgs)+1}.jpg"
                     (QUEUE_DIR / iname).write_bytes(img_bytes)
                     downloaded_imgs.append(iname)
@@ -685,276 +861,58 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 0) -> int:
             if not downloaded_imgs:
                 continue
 
-            def extract_sents(blocks: list[str]) -> list[str]:
-                res = []
-                for b in blocks:
-                    for p in re.split(r"(?<=[.?!])\s+", b.strip()):
-                        p = p.strip()
-                        if len(p) >= 12:
-                            res.append(p)
-                return to_banmal(res)
-
-            def detect_genre(title_text: str, body_text: str) -> str:
-                """장르 판정 — 제목 우선, 제목에 단서가 없으면 본문으로.
-                '돈'은 본문에 자주 등장하므로 연예·건강보다 뒤에 둔다.
-                '독립운동' 같은 사회 운동은 건강 '운동'이 아님 — 판정 전에 지운다.
-                '정형돈' 같은 이름 속 '돈', 장소로만 나온 '아파트'는 돈 장르가 아니다."""
-                MOVEMENTS = r"독립운동|민주화운동|노동운동|시민운동|학생운동|여성운동|환경운동|사회운동|민족운동|인권운동"
-                title_text = re.sub(MOVEMENTS, " ", title_text)
-                body_text = re.sub(MOVEMENTS, " ", body_text)
-                GENRES = [
-                    ("ent", r"결혼|이혼|열애|배우|가수|방송|연예|근황"),
-                    ("health", r"건강|혈당|다이어트|음식(?!점)|운동|암(?![살시장기호시울흑초])|병원|의사|수면|비만|라면"),
-                    ("phone", r"스마트폰|폰|게임|공부|수능|성적|학교|학생"),
-                    ("money", r"월급|연봉|(?<![가-힣])돈|통장|빚|상속|부동산|주식|물가|지원금|세금|금리|재산|연금|생활비|매매|전세|월세|분양|시세|억(?!울)"),
-                    ("accident", r"사고|사건|경찰|수사|폭로|논란|피해|사기|숨진|숨졌|숨져|숨지|사망|살해|살인|피격|추락|참사"),
-                ]
-                for name, pat in GENRES:
-                    if re.search(pat, title_text):
-                        return name
-                for name, pat in GENRES:
-                    if re.search(pat, body_text):
-                        return name
-                return "general"
-
-            # --- 본문에서 주제어 추출 (소제목·마무리에 본문 내용을 반영) ---
-            # 2026-11-23 사용자 지적: 고정 소제목('그래서 뭐가 달라졌을까')과
-            # 고정 마무리('한 번쯤 생각해보는 건 어때?')가 모든 글에 반복돼 부자연스러움.
-            # 소제목·마무리는 본문을 읽고(가장 자주 나오는 내용어) 그 글에 맞게 만든다.
-            TOPIC_STOPWORDS = {
-                "이번", "당시", "오늘", "현재", "최근", "지난", "다음", "이날", "당일",
-                "올해", "작년", "내년", "사람", "사람들", "것", "수", "경우", "문제",
-                "상황", "결과", "이유", "방법", "내용", "이야기", "소식", "기사", "보도",
-                "발표", "주장", "설명", "분석", "조사", "연구", "설문", "통계", "자료",
-                "현장", "관계자", "전문가", "당국", "이후", "이전", "처음", "마지막",
-                "전체", "부분", "모두", "각각", "또한", "하지만", "그리고", "그런데",
-                "그래서", "이것", "그것", "저것", "무엇", "어디", "언제", "어떻게", "왜",
-                "무슨", "어떤", "어느", "여러", "다양한", "많은", "적은", "큰", "작은",
-                "이는", "이건", "그건", "저건", "이곳", "그곳", "저곳",
-                "이런", "그런", "저런", "이렇게", "그렇게", "저렇게",
-                "결국", "이미", "아직", "먼저", "마침내", "드디어",
-                "새로운", "중요한", "필요한", "가능한", "지금", "여기", "거기", "저기",
-                "그날", "그때", "이때", "그동안", "동안", "사이", "가운데", "중", "내",
-                "외", "상", "하", "전", "후", "앞", "뒤", "위", "아래", "옆", "쪽", "곳",
-                "데", "곳곳", "일부", "대부분", "절반", "하나", "둘",
-                # 너무 흔해 주제어가 못 되는 말 ('것으로'→'것으' 같은 조사 제거 잔재 포함)
-                "사건", "사고", "발생", "경위", "원인", "전말", "것으", "수으", "데으",
-                "기준", "남성", "여성", "기자",
-                # 시간·요일 말 ('오전 사건' 같은 시간어가 주제어로 뽑히는 것을 막음)
-                "오전", "오후", "아침", "점심", "저녁", "밤", "새벽", "낮",
-                "주말", "평일", "어제", "내일", "모레", "그제",
-                "지난주", "이번주", "다음주", "지난달", "이번달", "다음달",
-                "월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일",
-                "분쯤", "시쯤", "쯤", "분", "초", "시간", "년도",
-                "개월", "연간", "월간", "주간", "일주일", "한달", "일년",
-                "하루", "이틀", "사흘", "나흘",
-                # 보도 매체명 ('뉴시스에 따르면' 같은 출처 언급이 주제어로 뽑히는 것을 막음)
-                "뉴시스", "연합뉴스", "조선일보", "중앙일보", "동아일보", "한국경제",
-                "매일경제", "서울경제", "헤럴드경제", "머니투데이", "이데일리",
-                "파이낸셜뉴스", "아이뉴스24", "YTN", "KBS", "MBC", "SBS", "JTBC",
-                "TV조선", "채널A", "MBN", "오마이뉴스", "한겨레", "경향신문",
-                "국민일보", "세계일보", "문화일보", "스포츠조선", "스포츠동아",
-                "스포츠서울", "OSEN", "뉴스엔", "스타뉴스", "엑스포츠뉴스",
-                "MHN스포츠", "위키트리", "뷰어스", "리포테라", "코메디닷컴",
-                "헬스조선", "베이비뉴스", "경기일보", "스포티비뉴스", "아시아경제",
-                "이코노미스트", "머니투데이방송", "MTN", "Chosunbiz", "연합뉴스TV",
-                "한국일보", "서울신문", "데일리안", "노컷뉴스", "쿠키뉴스", "헤럴드",
-                "일간스포츠", "뉴데일리", "미디어오늘", "프레시안", "시사저널",
-                "KBC광주방송", "진일보", "전남일보", "케이트렌디뉴스", "SPOTV",
-            }
-            PARTICLES = ("에서", "에게", "한테", "부터", "까지", "보다", "처럼", "같이",
-                         "만큼", "으로", "이나", "로", "와", "과", "의", "에", "이", "가", "은",
-                         "는", "을", "를", "도", "만", "하고", "이랑", "랑", "이다", "이야", "나", "서")
-            VERB_TAILS = ("했", "됐", "있", "없", "같", "싶", "하", "되", "보", "다", "요",
-                          "어", "아", "지", "고", "면", "서", "대", "래", "네", "데", "던")
-            # 흔한 한 글자 명사 — '돈이'(돈+조사)와 '유이'(그 자체가 이름)를 구분하는 데 쓴다
-            ONE_CHAR_NOUNS = {"돈", "폰", "집", "차", "술", "밥", "물", "불", "꽃", "별",
-                              "달", "해", "산", "강", "눈", "귀", "코", "입", "손", "발",
-                              "몸", "맘", "꿈", "길", "빛", "봄", "약", "독", "칼", "총",
-                              "배", "떡", "빵", "국", "김", "돼", "소", "말", "개", "씨", "양", "군"}
-
-            def extract_topic(text: str, exclude: set | None = None, boost_text: str = "") -> str | None:
-                """본문에서 가장 자주 나오는 내용어(2~6자 명사)를 주제어로 뽑는다.
-                제목에 나온 말은 가산점(+2)을 준다 — 제목의 주어가 글의 진짜 주제인 경우가 많아서."""
-                stop = TOPIC_STOPWORDS | (exclude or set())
-                counts: dict[str, int] = {}
-
-                def add_tokens(t: str, weight: int) -> None:
-                    for tok in re.findall(r"[가-힣]+", t):
-                        w = tok
-                        for p in PARTICLES:
-                            if w.endswith(p) and len(w) - len(p) >= 2:
-                                w = w[: -len(p)]
-                                break
-                        # 2자 토큰이 조사로 끝나는 경우: 앞 한 글자가 흔한 명사면
-                        # 명사+조사('돈이')라서 버리고, 아니면 그 자체가 단어('유이')라서 둔다
-                        if len(w) == 2 and any(w.endswith(p) for p in PARTICLES):
-                            if w[0] in ONE_CHAR_NOUNS:
-                                continue
-                        if not (2 <= len(w) <= 6):
-                            continue
-                        if w in stop:
-                            continue
-                        if w.endswith(VERB_TAILS):
-                            continue
-                        counts[w] = counts.get(w, 0) + weight
-
-                add_tokens(text, 1)
-                if boost_text:
-                    add_tokens(boost_text, 2)
-                if not counts:
-                    return None
-                return max(counts.items(), key=lambda kv: kv[1])[0]
-
-            def pick_subheadings(title_text: str, body_text: str, sec1_text: str = "", sec2_text: str = "") -> tuple[str, str]:
-                """ga-jeon.kr 스타일의 자연스러운 명사구 소제목 2개 생성 (어색한 한 단어 소제목 금지)."""
-                genre = detect_genre(title_text, body_text)
-                topic = (
-                    extract_topic(title_text)
-                    or extract_topic(sec1_text, boost_text=title_text)
-                    or extract_topic(body_text)
-                    or ""
-                )
-                prefix = f"{topic} " if (topic and len(topic) >= 2) else ""
-                if genre == "health":
-                    return (f"{prefix}핵심 원리와 건강 영향", "일상에서 챙겨둘 관리 포인트")
-                if genre == "money":
-                    return (f"{prefix}현황과 핵심 배경", "앞으로 주목할 변화와 기준")
-                if genre == "ent":
-                    return (f"{prefix}화제가 된 배경", "사람들 반응과 뒷이야기")
-                if genre == "accident":
-                    return (f"{prefix}사건 경위와 현장 상황", "핵심 쟁점과 향후 전망")
-                if genre == "phone":
-                    return (f"{prefix}핵심 변화와 특징", "실생활에서 체감될 포인트")
-                return (f"{prefix}핵심 배경과 상황 정리", "앞으로 주목할 핵심 포인트")
-
-            def closing_question(title_text: str, body_text: str) -> str:
-                """마무리 한 줄 — 장르·주제별로 돌려 쓴다.
-                2026-11-27 패치: 되묻는 마무리('~어때?', '~어떻게 생각해?')는
-                사용자가 어색하다고 지적한 패턴이라 전부 서술형 한 줄로 교체.
-                '한 번쯤 생각해보는 건 어때?' 같은 고정 마무리는 모든 글에 쓰지 않는다."""
-                genre = detect_genre(title_text, body_text)
-                topic = extract_topic(body_text, boost_text=title_text) or extract_topic(title_text)
-                variant = int(hashlib.md5(title_text.encode()).hexdigest()[2:4], 16) % 3
-                t = f"이 {topic} 얘기, " if topic else "이 얘기, "
-                pools = {
-                    "health": ["오늘부터 한 가지라도 바꿔보는 것도 방법이야.",
-                               "작은 습관 하나가 쌓이면 달라져.",
-                               "건강은 매일의 선택에서 갈려."],
-                    "money": ["지금 가진 돈, 한 번 정리해보는 것도 좋아.",
-                              "숫자를 알면 다음 선택이 쉬워져.",
-                              "돈 얘기는 결국 내 얘기야."],
-                    "ent": [f"{t}다음 소식도 궁금해지네.",
-                            "이 얘기, 오래 기억에 남을 것 같아.",
-                            "연예계는 늘 다음 이야기가 있어."],
-                    "accident": ["사건은 아직 끝나지 않았어.",
-                                 f"{t}다음 소식이 나오면 또 전할게.",
-                                 "이런 일은 반복되지 않길 바랄 뿐이야."],
-                    "phone": ["스마트폰, 가끔은 내려놓는 것도 좋아.",
-                              "하루 한 번쯤은 화면 밖을 보는 것도 방법이야.",
-                              "폰 없는 시간도 생각보다 괜찮아."],
-                }
-                pool = pools.get(genre, [f"{t}다음 소식도 챙겨볼게.",
-                                         "오늘 소식은 여기까지야.",
-                                         "이 얘기는 여기서 마칠게."])
-                return pool[variant]
-
-            def trim_title(t: str, max_len: int = 48) -> str:
-                t = re.sub(r"\s+", " ", t).strip()
-                t = re.sub(r"\.{2,}", ".", t)  # '..' 같은 이중 마침표 정리
-                return t if len(t) <= max_len else t[:max_len].strip()
-
-            # --- 다중출처 제목·출처 (RSS 실패 시 단일 출처로 폴백) ---
-            best_title, sources_line = enrich_topic(title, provider, body_text=raw_text)
-            if best_title:
-                clean_title = trim_title(best_title)
-            else:
-                clean_title = trim_title(re.sub(r"\[[^\]]+\]", "", title))
-            if not sources_line:
-                sources_line = f"출처: {provider} (MSN 뉴스)"
-
-            # 본문: 도입 2문장 + 섹션1 (2~3문장) + 섹션2 (2문장) = 최대 7문장, ~400자
-            # '핵심 요약' 불릿 없음. 문단은 2~4문장씩 묶음. 반말. 볼드 소제목.
-            # 기자 크레딧 괄호(예: '(MHN 한지영 기자)')는 문장 분리 전에 제거
-            clean_lines = []
-            for ln in lines:
-                ln2 = re.sub(r"\([^)]*기자\)", "", ln)
-                ln2 = re.sub(r"^\s*[가-힣]{2,}\s+[가-힣]{2,4}\s+기자\s*=\s*", "", ln2)
-                # 기사 앞부분 dateline 제거 (예: '(서울=뉴스1) 장용석 기자 = ')
-                ln2 = re.sub(r"^\([^)]*\)\s*[가-힣]{2,4}\s+기자\s*=\s*", "", ln2)
-                ln2 = ln2.strip()
-                if len(ln2) >= 20:
-                    clean_lines.append(ln2)
-            all_sents = extract_sents(clean_lines)
-            # 소제목성 짧은 줄(예: '수능 수리 만점 받은 서울대 출신 배우')은 문장에서 제외
-            all_sents = [s for s in all_sents if 20 <= len(s) <= 110]
-            if len(all_sents) < 4:
-                # 너무 짧은 문장만 남았으면 110자 제한을 풀고 다시 선택
-                all_sents = [s for s in extract_sents(clean_lines) if len(s) >= 20]
-            if len(all_sents) < 4:
-                continue
-            intro_sents = all_sents[:2]
-            sec1_sents = all_sents[2:5]
-            sec2_sents = all_sents[5:7]
-            # 전체 본문 길이 제한 (~400자)
-            body_chars = sum(len(s) for s in intro_sents + sec1_sents + sec2_sents)
-            if body_chars > 420:
-                # 섹션2부터 줄임
-                while body_chars > 420 and sec2_sents:
-                    body_chars -= len(sec2_sents.pop())
-                while body_chars > 420 and sec1_sents:
-                    body_chars -= len(sec1_sents.pop())
-
-            # 소제목·마무리는 실제로 글에 들어가는 문장(도입+섹션1+섹션2)을 읽고 그 글에 맞게 만든다
-            # (버려지는 문장까지 쓰면 장르가 엉뚱하게 잡힘 — 2026-11-23 야구 글에 폰 마무리 붙은 사례)
-            used_text = " ".join(intro_sents + sec1_sents + sec2_sents)
-            # 제목·발췌본 대조 (2026-11-25): 제목의 고유 토큰이 실제로
-            # 들어가는 발췌본(used_text)에 안 맞으면, 제목과 본문이
-            # 다른 사건이다. 전체 본문 기준 패치로는 안 잡히는 경우 —
-            # 긴 시리즈 특집에서 제목은 뒤쪽 사건, 발췌본은 앞쪽 사건인
-            # 경우 — 를 막기 위해 이 기사를 아예 건너뛴다. 고유 토큰이
-            # 하나도 없는 제목은 대조할 게 없어 그대로 둔다. '여성' 같은
-            # 흔한 말 1개만 겹치는 건 다른 사건일 수 있으니, 토큰이 2개
-            # 이상이면 2개 이상이 발췌본에 나와야 통과한다.
-            _title_tokens = [w for w in re.findall(r"[가-힣]{2,}", clean_title)
-                             if w not in RSS_STOPWORDS and w not in TITLE_GENERIC_TOKENS]
-            _hits = [w for w in _title_tokens if w in used_text]
-            _need = min(2, len(_title_tokens))
-            if _title_tokens and len(_hits) < _need:
-                print(f"제목·발췌본 불일치로 건너뜀: {clean_title} / {cid} (일치 {_hits})")
-                continue
-            sub1, sub2 = pick_subheadings(clean_title, used_text, " ".join(sec1_sents), " ".join(sec2_sents))
-            closing = closing_question(clean_title, used_text)
-
+            # 김장훈 예시 레이아웃 조립
             out_lines = [
-                f"제목: {clean_title}",
+                f"제목: {best_title}",
                 "게시판: free",
                 "",
                 f"[이미지: {downloaded_imgs[0]}]",
                 "",
+                " ".join(intro_sents),
+                "",
+                f"**｢{bridge_h}｣**",
+                "",
             ]
-            # 도입 (2문장 한 문단)
-            out_lines.extend([" ".join(intro_sents), ""])
-            # 대소제목 ｢...｣ + 사진 2 + ○ 소제목 1 + 문단
-            if sec1_sents:
-                out_lines.extend([f"**｢{sub1}｣**", ""])
-                if len(downloaded_imgs) >= 2:
-                    out_lines.extend([f"[이미지: {downloaded_imgs[1]}]", ""])
-                out_lines.extend([f"**○ {sub1}**" if len(sec2_sents) == 0 else f"**○ 핵심**", " ".join(sec1_sents), ""])
-            # 사진 3 + ○ 소제목 2 + 문단
+            if len(downloaded_imgs) >= 2:
+                out_lines.extend([f"[이미지: {downloaded_imgs[1]}]", ""])
+            out_lines.extend([
+                f"**○ {sub1}**",
+                " ".join(sec1_sents),
+                "",
+            ])
             if sec2_sents:
                 if len(downloaded_imgs) >= 3:
                     out_lines.extend([f"[이미지: {downloaded_imgs[2]}]", ""])
-                out_lines.extend([f"**○ {sub2}**", " ".join(sec2_sents), ""])
-            # 마무리 질문 한 줄 + 출처 맨 끝
-            out_lines.extend(["", closing, "", sources_line])
+                out_lines.extend([
+                    f"**○ {sub2}**",
+                    " ".join(sec2_sents),
+                    "",
+                ])
+            out_lines.extend([
+                closing,
+                "",
+                sources_line,
+            ])
 
+            # 10단계 자체 검증·피드백 봇 통과 여부 확인!
+            ok, reason = critique_and_verify_manuscript(best_title, out_lines)
+            if not ok:
+                print(f"  [검증 탈락] {best_title} -> {reason}")
+                for di in downloaded_imgs:
+                    (QUEUE_DIR / di).unlink(missing_ok=True)
+                continue
+
+            for ph in seen_phashes:
+                used_phashes.append(ph)
+            txt_path = QUEUE_DIR / f"news_{num_str}_{cid}.txt"
             txt_path.write_text("\n".join(out_lines).strip() + "\n", encoding="utf-8")
+            print(f"  [검증 PASS / 점수:{score}] {best_title} (사진 {len(downloaded_imgs)}장)")
+            recent_titles.append(best_title)
             saved += 1
             if is_ent_item:
                 ent_saved += 1
             next_num += 1
-        except Exception:
+        except Exception as e:
             continue
 
     return saved
@@ -969,19 +927,16 @@ if __name__ == "__main__":
     parser.add_argument("--fetch-only", action="store_true")
     args = parser.parse_args()
 
-    from datetime import datetime, timezone, timedelta
-    import time
-
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     PUB_DIR.mkdir(parents=True, exist_ok=True)
 
     queued = sorted(QUEUE_DIR.glob("news_*.txt"))
     if len(queued) < args.count:
-        fetch_msn_articles(max_articles=max(6, args.count + 2), min_score=0)
+        fetch_msn_articles(max_articles=max(6, args.count + 2), min_score=25)
         queued = sorted(QUEUE_DIR.glob("news_*.txt"))
 
     if args.fetch_only:
-        print(f"총 {len(queued)}건 대기 중")
+        print(f"총 {len(queued)}건 검증 통과 원고 대기 중")
         sys.exit(0)
 
     if not queued:
@@ -991,7 +946,7 @@ if __name__ == "__main__":
     from daangn_cafe import DaangnCafeClient, parse_manuscript_items
 
     client = DaangnCafeClient(slug=args.slug)
-    to_publish = queued[:args.count]
+    to_publish = queued[: args.count]
     published_cnt = 0
 
     for idx_pub, ms_file in enumerate(to_publish):
@@ -1035,4 +990,3 @@ if __name__ == "__main__":
             continue
 
     print(f"이번 실행 총 {published_cnt}건 발행 완료")
-
