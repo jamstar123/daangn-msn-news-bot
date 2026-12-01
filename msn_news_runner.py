@@ -490,14 +490,34 @@ def convert_sentence_to_banmal(raw_sent: str, idx: int = 0) -> str:
     s = re.sub(r"하다\.", "해.", s)
     s = re.sub(r"([가-힣])이다\.", lambda m: m.group(1) + ("이야." if _has_batchim(m.group(1)) else "야."), s)
 
-    # 4) 격식체/존댓말 잔재 정리
-    s = re.sub(r"합니다\.", "해.", s)
-    s = re.sub(r"됩니다\.", "돼.", s)
-    s = re.sub(r"있습니다\.", "있어.", s)
-    s = re.sub(r"없습니다\.", "없어.", s)
-    s = re.sub(r"했습니다\.", "했어.", s)
-    s = re.sub(r"됐습니다\.", "됐어.", s)
-    s = re.sub(r"입니다\.", "이야.", s)
+    # 4) 격식체(-습니다/-ㅂ니다) 및 존댓말 잔재 100% 완벽 변환 ('숨졌습니어' 원천 차단!)
+    def _seumnida_conv(m):
+        st = m.group(1)
+        pts = _syllable_parts(st[-1])
+        if pts and pts[2] == 20:  # ㅆ 받침 과거형 (숨졌습니다 -> 숨졌어, 입었습니다 -> 입었어)
+            return st + "어."
+        return _stem_plus_ending(st) + "."
+
+    s = re.sub(r"([가-힣]+)습니다\.", _seumnida_conv, s)
+
+    def _bnida_conv(m):
+        st = m.group(1)
+        pts = _syllable_parts(st[-1])
+        if not pts or pts[2] != 17:  # ㅂ 받침이 아니면 패스
+            return m.group(0)
+        base = st[:-1] + _compose(pts[0], pts[1], 0)
+        if base.endswith("하"):
+            return base[:-1] + "해."
+        if base in ("이", "아니"):
+            return base + "야."
+        if base.endswith(("나", "가", "와", "봐", "줘")):
+            return base + "."
+        lp = _syllable_parts(base[-1])
+        if lp and lp[1] == 20:
+            return base[:-1] + _compose(lp[0], 6, lp[2]) + "."
+        return _stem_plus_ending(base) + "."
+
+    s = re.sub(r"([가-힣]+)니다\.", _bnida_conv, s)
     s = re.sub(r"해요\.", "해.", s)
     s = re.sub(r"돼요\.", "돼.", s)
     s = re.sub(r"어요\.", "어.", s)
@@ -701,6 +721,7 @@ def critique_and_verify_manuscript(title: str, out_lines: list[str]) -> tuple[bo
 
     bad_endings = [
         (r"(?:봤|났|갔|왔|샀|탔|잤|받았|찾았|잡았|남았|알았|살았)아\.", "과거형 모음조화 비문(~봤아/~났아)"),
+        (r"[가-힣]+습니[어아]\.", "격식체 변환 비문(~습니어)"),
         (r"눈길을\s*꺼\.", "불규칙 동사 오변환(눈길을 꺼)"),
         (r"[가-힣]+(?:졌|었|았|였|겠)라", "어미 파손(~졌라)"),
         (r"[가-힣]+(?:니다|세요|해요|돼요|어요|아요)\.", "존댓말 어미 혼입"),
@@ -890,18 +911,23 @@ def fetch_msn_articles(max_articles: int = 5, min_score: int = 25) -> int:
             if not unique_img_urls:
                 continue
 
-            # 본문 문장 분리 및 중복 제거 (원문 우선 + 부족하면 타 매체 팩트 보강)
+            # 본문 문장 분리 및 의미 중복 제거 (타 매체 기사 보강 시 도입부 동어반복 원천 차단!)
             raw_sents = []
             seen_sent_keys = set()
+            seen_word_sets: list[set[str]] = []
             for p_block in (paras + extra_paras):
-                # 따옴표 안의 마침표로 잘못 쪼개지지 않도록 안전 분리
                 for sp in re.split(r'(?<=[.?!])\s+(?=[가-힣A-Za-z0-9“"‘\'(\[])', p_block):
                     sp = sp.strip()
                     if 22 <= len(sp) <= 135:
                         key = re.sub(r"\s+", "", sp)[:18]
-                        if key not in seen_sent_keys:
-                            seen_sent_keys.add(key)
-                            raw_sents.append(sp)
+                        wset = set(re.findall(r"[가-힣]{2,}", sp))
+                        if key in seen_sent_keys:
+                            continue
+                        if len(wset) >= 4 and any(len(wset & prev) / len(wset) >= 0.55 for prev in seen_word_sets):
+                            continue
+                        seen_sent_keys.add(key)
+                        seen_word_sets.append(wset)
+                        raw_sents.append(sp)
 
             if len(raw_sents) < 4:
                 continue
