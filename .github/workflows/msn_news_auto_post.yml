@@ -1,8 +1,9 @@
-name: Today News Auto Post (4x per Run, 06:00-24:00 KST)
+name: Today News Auto Post (5x Daily x 4 Posts = 20/Day)
 
 on:
   schedule:
-    - cron: '7,37 21-23,0-14 * * *'
+    # 하루 5회 안정 스케줄 (KST 07:17, 11:17, 15:17, 19:17, 22:17) x 4건 = 하루 20건
+    - cron: '17 22,2,6,10,13 * * *'
   workflow_dispatch:
     inputs:
       count:
@@ -24,7 +25,7 @@ jobs:
       - name: 저장소 체크아웃
         uses: actions/checkout@v4
 
-      - name: Python 3.10 및 Pillow 설정
+      - name: Python 3.10 설정
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
